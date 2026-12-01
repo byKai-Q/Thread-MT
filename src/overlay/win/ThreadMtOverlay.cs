@@ -1,0 +1,1607 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
+
+namespace ThreadMtOverlay
+{
+    internal static class NativeMethods
+    {
+        public const int GWL_EXSTYLE = -20;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+    }
+
+    internal sealed class DetectedThought
+    {
+        public string HeaderText;
+        public Rect HeaderRect;
+        public Rect ContentRect;
+        public string Snippet;
+        public string Signature;
+    }
+
+    internal sealed class TranslationPayload
+    {
+        public bool Ok;
+        public string Error;
+        public string OriginalText;
+        public string TranslatedText;
+        public string Provider;
+        public string Model;
+        public string TargetLang;
+        public int ElapsedMs;
+        public bool FromCache;
+        public string VramAction;
+        public bool MatchedFromTranscript;
+    }
+
+    internal sealed class AlignedPair
+    {
+        public int Index;
+        public string Original;
+        public string Translated;
+        public double OrigVisualWidth;
+        public double TransVisualWidth;
+    }
+
+    internal static class BilingualAligner
+    {
+        private static readonly Regex CjkRegex = new Regex(
+            @"[\u2E80-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]",
+            RegexOptions.Compiled
+        );
+
+        public static double EstimateVisualWidth(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return 0;
+            string s = text.Trim();
+            int cjk = CjkRegex.Matches(s).Count;
+            int other = s.Length - cjk;
+            return cjk * 1.9 + other;
+        }
+
+        private static List<string> SplitParagraphs(string text, bool singleLineFallback)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrWhiteSpace(text)) return list;
+            string norm = text.Replace("\r\n", "\n").Trim();
+            string[] parts = Regex.Split(norm, @"\n{2,}");
+            if (parts.Length <= 1 && singleLineFallback)
+            {
+                parts = Regex.Split(norm, @"\n+");
+            }
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string t = parts[i].Trim();
+                if (t.Length > 0) list.Add(t);
+            }
+            return list;
+        }
+
+        private static List<string> GroupByProportion(List<string> longList, int targetCount)
+        {
+            var groups = new List<string>();
+            if (targetCount <= 1)
+            {
+                groups.Add(string.Join("\n\n", longList.ToArray()));
+                return groups;
+            }
+            if (longList.Count <= targetCount) return longList;
+
+            double total = 0;
+            double[] weights = new double[longList.Count];
+            for (int i = 0; i < longList.Count; i++)
+            {
+                weights[i] = Math.Max(1.0, EstimateVisualWidth(longList[i]));
+                total += weights[i];
+            }
+            double target = total / targetCount;
+
+            var bucket = new List<string>();
+            double acc = 0;
+            for (int i = 0; i < longList.Count; i++)
+            {
+                bucket.Add(longList[i]);
+                acc += weights[i];
+                int remItems = longList.Count - 1 - i;
+                int remSlots = targetCount - 1 - groups.Count;
+                if (remSlots > 0 && (acc >= target * 0.85 || remItems == remSlots))
+                {
+                    groups.Add(string.Join("\n\n", bucket.ToArray()));
+                    bucket.Clear();
+                    acc = 0;
+                }
+            }
+            if (bucket.Count > 0)
+            {
+                string joined = string.Join("\n\n", bucket.ToArray());
+                if (groups.Count < targetCount) groups.Add(joined);
+                else groups[groups.Count - 1] = groups[groups.Count - 1] + "\n\n" + joined;
+            }
+            return groups;
+        }
+
+        public static List<AlignedPair> Align(string original, string translated)
+        {
+            List<string> orig = SplitParagraphs(original, false);
+            List<string> trans = SplitParagraphs(translated, false);
+            if (orig.Count == 0 && trans.Count == 0) return new List<AlignedPair>();
+            if (orig.Count == 0) orig.Add("");
+            if (trans.Count == 0) trans.Add("");
+
+            if (orig.Count != trans.Count)
+            {
+                List<string> oSingle = SplitParagraphs(original, true);
+                List<string> tSingle = SplitParagraphs(translated, true);
+                if (oSingle.Count == tSingle.Count && oSingle.Count > 1)
+                {
+                    orig = oSingle;
+                    trans = tSingle;
+                }
+                else if (orig.Count > trans.Count)
+                {
+                    orig = GroupByProportion(orig, trans.Count);
+                }
+                else
+                {
+                    trans = GroupByProportion(trans, orig.Count);
+                }
+            }
+
+            int n = Math.Max(orig.Count, trans.Count);
+            var pairs = new List<AlignedPair>();
+            for (int i = 0; i < n; i++)
+            {
+                string o = i < orig.Count ? orig[i] : "";
+                string t = i < trans.Count ? trans[i] : "";
+                var p = new AlignedPair();
+                p.Index = i + 1;
+                p.Original = o;
+                p.Translated = t;
+                p.OrigVisualWidth = Math.Max(1.0, EstimateVisualWidth(o));
+                p.TransVisualWidth = Math.Max(1.0, EstimateVisualWidth(t));
+                pairs.Add(p);
+            }
+            return pairs;
+        }
+    }
+
+    internal sealed class BridgeClient
+    {
+        private readonly string _baseUrl;
+        private readonly string _token;
+        private readonly JavaScriptSerializer _json;
+
+        public BridgeClient(int port, string token)
+        {
+            _baseUrl = "http://127.0.0.1:" + port.ToString();
+            _token = token;
+            _json = new JavaScriptSerializer();
+            _json.MaxJsonLength = 8 * 1024 * 1024;
+        }
+
+        public Dictionary<string, object> PostHeartbeat(bool windowFound, int thoughtCount, string errMsg)
+        {
+            try
+            {
+                var body = new Dictionary<string, object>();
+                body["windowFound"] = windowFound;
+                body["thoughtCount"] = thoughtCount;
+                if (!string.IsNullOrEmpty(errMsg)) body["error"] = errMsg;
+                string raw = PostJson("/api/heartbeat", _json.Serialize(body), 3000);
+                return _json.Deserialize<Dictionary<string, object>>(raw);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public TranslationPayload TranslateSnippet(string snippet, bool forceRefresh)
+        {
+            var payload = new TranslationPayload();
+            try
+            {
+                var body = new Dictionary<string, object>();
+                body["snippet"] = snippet;
+                body["forceRefresh"] = forceRefresh;
+                string raw = PostJson("/api/translate-snippet", _json.Serialize(body), 120000);
+                var obj = _json.Deserialize<Dictionary<string, object>>(raw);
+                bool ok = obj != null && obj.ContainsKey("ok") && Convert.ToBoolean(obj["ok"]);
+                if (!ok)
+                {
+                    payload.Ok = false;
+                    payload.Error = (obj != null && obj.ContainsKey("error"))
+                        ? Convert.ToString(obj["error"])
+                        : "Translation failed";
+                    return payload;
+                }
+
+                payload.Ok = true;
+                payload.OriginalText = obj.ContainsKey("originalText") ? Convert.ToString(obj["originalText"]) : snippet;
+                payload.MatchedFromTranscript = obj.ContainsKey("matchedFromTranscript") && Convert.ToBoolean(obj["matchedFromTranscript"]);
+
+                var rec = obj.ContainsKey("record") ? obj["record"] as Dictionary<string, object> : null;
+                if (rec != null)
+                {
+                    payload.TranslatedText = rec.ContainsKey("translatedText") ? Convert.ToString(rec["translatedText"]) : "";
+                    payload.Provider = rec.ContainsKey("provider") ? Convert.ToString(rec["provider"]) : "";
+                    payload.Model = rec.ContainsKey("model") ? Convert.ToString(rec["model"]) : "";
+                    payload.TargetLang = rec.ContainsKey("targetLang") ? Convert.ToString(rec["targetLang"]) : "";
+                    payload.ElapsedMs = rec.ContainsKey("elapsedMs") ? Convert.ToInt32(rec["elapsedMs"]) : 0;
+                    payload.FromCache = rec.ContainsKey("fromCache") && Convert.ToBoolean(rec["fromCache"]);
+                    payload.VramAction = rec.ContainsKey("vramAction") && rec["vramAction"] != null
+                        ? Convert.ToString(rec["vramAction"])
+                        : "";
+                }
+                return payload;
+            }
+            catch (Exception ex)
+            {
+                payload.Ok = false;
+                payload.Error = ex.Message;
+                return payload;
+            }
+        }
+
+        private string PostJson(string path, string jsonBody, int timeoutMs)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(_baseUrl + path);
+            req.Method = "POST";
+            req.ContentType = "application/json; charset=utf-8";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.Headers["X-Thread-MT-Token"] = _token;
+
+            byte[] bytes = Encoding.UTF8.GetBytes(jsonBody);
+            req.ContentLength = bytes.Length;
+            using (Stream s = req.GetRequestStream())
+            {
+                s.Write(bytes, 0, bytes.Length);
+            }
+
+            try
+            {
+                using (var res = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Response != null)
+                {
+                    using (var sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+                throw;
+            }
+        }
+    }
+
+    internal static class UiaScanner
+    {
+        private static readonly Regex ThoughtHeaderRegex = new Regex(
+            @"^(Thought for\s+\d+|Thinking|思考了|已思考|思考中)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase
+        );
+
+        private static readonly Regex UiNoiseRegex = new Regex(
+            @"^(Analyzed|Ran\s+|Edited\s+|Created\s+|Read\s+|Worked for|Explored\s+|Thought for|Searching|Checking|Select model|选择模型|输入问题|Ask anything|Always Proceed|Review|Accept|Reject)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase
+        );
+
+        private static readonly Regex FileRefOnlyRegex = new Regex(
+            @"^[\w\-./\\]+?\.(ts|tsx|js|jsx|cjs|mjs|cs|md|json|css|html|py|txt|yml|yaml)(#L\d+(-\d+)?)?$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase
+        );
+
+        private static bool IsLikelyThoughtParagraph(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            string t = s.Trim();
+            if (t.Length < 24) return false;
+            if (UiNoiseRegex.IsMatch(t)) return false;
+            if (FileRefOnlyRegex.IsMatch(t)) return false;
+
+            // Require real sentence-like natural language (at least 4 words or 16+ CJK chars)
+            int spaces = 0;
+            int cjk = 0;
+            for (int i = 0; i < t.Length; i++)
+            {
+                char ch = t[i];
+                if (ch == ' ') spaces++;
+                else if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
+            }
+            return (spaces >= 4) || (cjk >= 16);
+        }
+
+        private static void CollectTextFromSubtree(
+            AutomationElement container,
+            Rect winRect,
+            List<Tuple<string, Rect>> output,
+            HashSet<string> seen
+        )
+        {
+            if (container == null) return;
+            try
+            {
+                // Strictly read ControlType.Text (never Button/Hyperlink/MenuItem UI labels)
+                AutomationElementCollection textNodes = container.FindAll(
+                    TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)
+                );
+                if (textNodes == null) return;
+                for (int i = 0; i < textNodes.Count; i++)
+                {
+                    try
+                    {
+                        AutomationElement tn = textNodes[i];
+                        if (tn == null) continue;
+                        string name = tn.Current.Name;
+                        if (!IsLikelyThoughtParagraph(name)) continue;
+                        string clean = name.Trim();
+                        if (seen.Contains(clean)) continue;
+
+                        Rect r = tn.Current.BoundingRectangle;
+                        // Even inside a scrolled pane, keep text that overlaps or sits inside the window
+                        if (r.IsEmpty) continue;
+                        // Exclude bottom composer / model-picker area (bottom 120px of window)
+                        if (r.Top > winRect.Bottom - 120) continue;
+
+                        seen.Add(clean);
+                        output.Add(Tuple.Create(clean, r));
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static List<Tuple<string, Rect>> ExtractThoughtBodyForHeader(
+            AutomationElement headerEl,
+            Rect headerRect,
+            Rect winRect,
+            double maxY,
+            List<Tuple<string, Rect>> fallbackTextBlocks
+        )
+        {
+            var matched = new List<Tuple<string, Rect>>();
+            var seen = new HashSet<string>();
+
+            // Strategy 1 (Most accurate): Walk DOM hierarchy to the sibling right after the "Thought for Xs" button
+            try
+            {
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement current = headerEl;
+                for (int level = 0; level < 3 && current != null; level++)
+                {
+                    AutomationElement sib = walker.GetNextSibling(current);
+                    int sibSteps = 0;
+                    while (sib != null && sibSteps < 3)
+                    {
+                        Rect sr = Rect.Empty;
+                        try { sr = sib.Current.BoundingRectangle; } catch { }
+                        string sName = "";
+                        try { sName = sib.Current.Name ?? ""; } catch { }
+
+                        // Stop if we hit the next thought header or tool step row
+                        if (!string.IsNullOrEmpty(sName) &&
+                            (ThoughtHeaderRegex.IsMatch(sName.Trim()) || UiNoiseRegex.IsMatch(sName.Trim())))
+                        {
+                            break;
+                        }
+
+                        if (!sr.IsEmpty && sr.Top >= headerRect.Bottom - 8 && sr.Top <= maxY && sr.Top < winRect.Bottom - 120)
+                        {
+                            CollectTextFromSubtree(sib, winRect, matched, seen);
+                            if (matched.Count > 0) return matched;
+                        }
+
+                        sib = walker.GetNextSibling(sib);
+                        sibSteps++;
+                    }
+                    current = walker.GetParent(current);
+                }
+            }
+            catch
+            {
+            }
+
+            // Strategy 2 (Geometry fallback using ONLY pure ControlType.Text nodes, strictly excluding composer zone)
+            for (int t = 0; t < fallbackTextBlocks.Count; t++)
+            {
+                Rect tr = fallbackTextBlocks[t].Item2;
+                if (tr.Top >= headerRect.Bottom - 4 && tr.Top <= maxY && tr.Top < winRect.Bottom - 120)
+                {
+                    if (tr.Left >= headerRect.Left - 36 && tr.Left <= headerRect.Left + 160)
+                    {
+                        string para = fallbackTextBlocks[t].Item1;
+                        if (!seen.Contains(para))
+                        {
+                            seen.Add(para);
+                            matched.Add(fallbackTextBlocks[t]);
+                        }
+                    }
+                }
+            }
+            return matched;
+        }
+
+        public static bool IsAntigravityHandle(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            try
+            {
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return false;
+
+                var sb = new StringBuilder(256);
+                NativeMethods.GetWindowText(hWnd, sb, sb.Capacity);
+                string title = sb.ToString();
+                if (title.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+
+                try
+                {
+                    Process p = Process.GetProcessById((int)pid);
+                    string pname = p.ProcessName ?? "";
+                    if (pname.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static List<DetectedThought> ScanWindow(IntPtr hWnd, out string scanError)
+        {
+            scanError = null;
+            var results = new List<DetectedThought>();
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(hWnd);
+                if (root == null) return results;
+
+                Rect winRect = root.Current.BoundingRectangle;
+                if (winRect.IsEmpty || winRect.Width < 200 || winRect.Height < 200) return results;
+
+                var cond = new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group)
+                );
+
+                AutomationElementCollection nodes = root.FindAll(TreeScope.Descendants, cond);
+                if (nodes == null || nodes.Count == 0) return results;
+
+                var headers = new List<Tuple<AutomationElement, string, Rect>>();
+                var pureTextBlocks = new List<Tuple<string, Rect>>();
+
+                int count = nodes.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    try
+                    {
+                        AutomationElement el = nodes[i];
+                        if (el == null) continue;
+                        string name = el.Current.Name;
+                        if (string.IsNullOrWhiteSpace(name)) continue;
+                        Rect r = el.Current.BoundingRectangle;
+                        if (r.IsEmpty || r.Width < 16 || r.Height < 10) continue;
+                        // Exclude top window chrome and bottom prompt/model-selector composer area
+                        if (r.Bottom < winRect.Top + 40 || r.Top > winRect.Bottom - 120) continue;
+                        if (r.Right < winRect.Left || r.Left > winRect.Right) continue;
+
+                        string trimmed = name.Trim();
+                        ControlType ct = el.Current.ControlType;
+
+                        if (trimmed.Length <= 48 && ThoughtHeaderRegex.IsMatch(trimmed))
+                        {
+                            bool dup = false;
+                            for (int h = 0; h < headers.Count; h++)
+                            {
+                                Rect hr = headers[h].Item3;
+                                if (Math.Abs(hr.Top - r.Top) < 12 && Math.Abs(hr.Left - r.Left) < 30)
+                                {
+                                    // Prefer Button element for reliable DOM sibling traversal
+                                    if (ct == ControlType.Button || r.Width < hr.Width)
+                                    {
+                                        headers[h] = Tuple.Create(el, trimmed, r);
+                                    }
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup)
+                            {
+                                headers.Add(Tuple.Create(el, trimmed, r));
+                            }
+                        }
+                        else if (ct == ControlType.Text && IsLikelyThoughtParagraph(trimmed))
+                        {
+                            // Strictly ONLY pure ControlType.Text nodes (never Buttons / File links / Model selector)
+                            pureTextBlocks.Add(Tuple.Create(trimmed, r));
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                headers.Sort(delegate(Tuple<AutomationElement, string, Rect> a, Tuple<AutomationElement, string, Rect> b)
+                {
+                    return a.Item3.Top.CompareTo(b.Item3.Top);
+                });
+
+                for (int i = 0; i < headers.Count; i++)
+                {
+                    AutomationElement headerEl = headers[i].Item1;
+                    string headerText = headers[i].Item2;
+                    Rect headerRect = headers[i].Item3;
+                    double maxY = (i + 1 < headers.Count)
+                        ? Math.Min(headers[i + 1].Item3.Top - 6, headerRect.Bottom + 420)
+                        : Math.Min(winRect.Bottom - 120, headerRect.Bottom + 420);
+
+                    List<Tuple<string, Rect>> matchedParagraphs = ExtractThoughtBodyForHeader(
+                        headerEl,
+                        headerRect,
+                        winRect,
+                        maxY,
+                        pureTextBlocks
+                    );
+
+                    if (matchedParagraphs.Count == 0) continue;
+
+                    matchedParagraphs.Sort(delegate(Tuple<string, Rect> a, Tuple<string, Rect> b)
+                    {
+                        return a.Item2.Top.CompareTo(b.Item2.Top);
+                    });
+
+                    var sb = new StringBuilder();
+                    double minLeft = double.MaxValue;
+                    double minTop = double.MaxValue;
+                    double maxRight = double.MinValue;
+                    double maxBottom = double.MinValue;
+                    string lastLine = "";
+
+                    for (int p = 0; p < matchedParagraphs.Count; p++)
+                    {
+                        string para = matchedParagraphs[p].Item1;
+                        if (para == lastLine) continue;
+                        lastLine = para;
+
+                        if (sb.Length > 0) sb.Append("\n\n");
+                        sb.Append(para);
+
+                        Rect pr = matchedParagraphs[p].Item2;
+                        if (pr.Left < minLeft) minLeft = pr.Left;
+                        if (pr.Top < minTop) minTop = pr.Top;
+                        if (pr.Right > maxRight) maxRight = pr.Right;
+                        if (pr.Bottom > maxBottom) maxBottom = pr.Bottom;
+
+                        if (sb.Length > 1800) break;
+                    }
+
+                    string snippet = sb.ToString().Trim();
+                    if (!IsLikelyThoughtParagraph(snippet)) continue;
+
+                    Rect contentRect = new Rect(
+                        minLeft,
+                        minTop,
+                        Math.Max(180, maxRight - minLeft),
+                        Math.Max(40, maxBottom - minTop)
+                    );
+
+                    var dt = new DetectedThought();
+                    dt.HeaderText = headerText;
+                    dt.HeaderRect = headerRect;
+                    dt.ContentRect = contentRect;
+                    dt.Snippet = snippet;
+                    dt.Signature = headerText + "|" + snippet.Substring(0, Math.Min(64, snippet.Length));
+                    results.Add(dt);
+                }
+            }
+            catch (Exception ex)
+            {
+                scanError = ex.Message;
+            }
+            return results;
+        }
+    }
+
+    /* Clean Material Design 3 Elevated Surface Pill Badge (Zero AI-Slop Gradient) */
+    internal sealed class BadgeWindow : Window
+    {
+        private readonly Button _btn;
+        private readonly Border _border;
+        private readonly TextBlock _label;
+        public event Action Clicked;
+
+        public BadgeWindow()
+        {
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+            ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.WidthAndHeight;
+
+            _label = new TextBlock();
+            _label.Text = "译";
+            _label.Foreground = new SolidColorBrush(Color.FromRgb(26, 86, 219));
+            _label.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            _label.FontSize = 11.5;
+            _label.FontWeight = FontWeights.SemiBold;
+            _label.VerticalAlignment = VerticalAlignment.Center;
+
+            _border = new Border();
+            _border.CornerRadius = new CornerRadius(12);
+            _border.Padding = new Thickness(10, 3, 10, 4);
+            _border.Margin = new Thickness(4);
+            _border.Background = new SolidColorBrush(Color.FromRgb(255, 255, 255));
+            _border.BorderBrush = new SolidColorBrush(Color.FromRgb(210, 218, 232));
+            _border.BorderThickness = new Thickness(1);
+            _border.Child = _label;
+            _border.Effect = new DropShadowEffect
+            {
+                BlurRadius = 8,
+                ShadowDepth = 1,
+                Opacity = 0.14,
+                Color = Color.FromRgb(15, 23, 42)
+            };
+
+            _btn = new Button();
+            _btn.Content = _border;
+            _btn.Background = Brushes.Transparent;
+            _btn.BorderThickness = new Thickness(0);
+            _btn.Padding = new Thickness(0);
+            _btn.Cursor = Cursors.Hand;
+            _btn.Focusable = false;
+
+            var tpl = new ControlTemplate(typeof(Button));
+            tpl.VisualTree = new FrameworkElementFactory(typeof(ContentPresenter));
+            _btn.Template = tpl;
+
+            _btn.MouseEnter += delegate
+            {
+                _border.Background = new SolidColorBrush(Color.FromRgb(232, 240, 254));
+                _border.BorderBrush = new SolidColorBrush(Color.FromRgb(147, 180, 245));
+            };
+            _btn.MouseLeave += delegate
+            {
+                _border.Background = new SolidColorBrush(Color.FromRgb(255, 255, 255));
+                _border.BorderBrush = new SolidColorBrush(Color.FromRgb(210, 218, 232));
+            };
+            _btn.Click += delegate
+            {
+                if (Clicked != null) Clicked();
+            };
+
+            Content = _btn;
+            SourceInitialized += OnSourceInitialized;
+        }
+
+        private void OnSourceInitialized(object sender, EventArgs e)
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            int ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
+            NativeMethods.SetWindowLong(
+                hwnd,
+                NativeMethods.GWL_EXSTYLE,
+                ex | NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TOOLWINDOW
+            );
+        }
+
+        public void SetLabel(string text, bool busy)
+        {
+            _label.Text = text;
+            _btn.IsEnabled = !busy;
+            Opacity = busy ? 0.8 : 1.0;
+        }
+    }
+
+    /* MD3 Editorial Translation Popup with Paragraph-Aligned Bilingual Columns */
+    internal sealed class TranslationPopupWindow : Window
+    {
+        private readonly TextBlock _titleText;
+        private readonly StackPanel _contentHost;
+        private readonly TextBlock _metaText;
+        private readonly Button _modeTranslatedBtn;
+        private readonly Button _modeBilingualBtn;
+        private readonly Button _modeOriginalBtn;
+        private readonly Button _copyBtn;
+        private readonly Button _retryBtn;
+
+        private TranslationPayload _payload;
+        private string _displayMode = "translated";
+        public event Action RetryRequested;
+        public event Action<string> ModeChanged;
+
+        public TranslationPopupWindow()
+        {
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            Width = 500;
+            MaxHeight = 520;
+            SizeToContent = SizeToContent.Height;
+
+            var outer = new Border();
+            outer.Margin = new Thickness(10);
+            outer.CornerRadius = new CornerRadius(16);
+            outer.Background = new SolidColorBrush(Color.FromRgb(255, 255, 255));
+            outer.BorderBrush = new SolidColorBrush(Color.FromRgb(224, 228, 236));
+            outer.BorderThickness = new Thickness(1);
+            outer.Effect = new DropShadowEffect
+            {
+                BlurRadius = 24,
+                ShadowDepth = 6,
+                Opacity = 0.16,
+                Color = Color.FromRgb(15, 23, 42)
+            };
+
+            var rootGrid = new Grid();
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            // Top bar (draggable)
+            var headerBar = new DockPanel();
+            headerBar.LastChildFill = true;
+
+            var headerBorder = new Border();
+            headerBorder.CornerRadius = new CornerRadius(16, 16, 0, 0);
+            headerBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(234, 238, 245));
+            headerBorder.BorderThickness = new Thickness(0, 0, 0, 1);
+            headerBorder.Padding = new Thickness(14, 9, 12, 9);
+            headerBorder.Background = new SolidColorBrush(Color.FromRgb(248, 249, 251));
+            headerBorder.Child = headerBar;
+            headerBorder.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { DragMove(); } catch { }
+                }
+            };
+
+            var actionsPanel = new StackPanel();
+            actionsPanel.Orientation = Orientation.Horizontal;
+            actionsPanel.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(actionsPanel, Dock.Right);
+
+            var segBorder = new Border();
+            segBorder.CornerRadius = new CornerRadius(12);
+            segBorder.Background = new SolidColorBrush(Color.FromRgb(238, 241, 246));
+            segBorder.Padding = new Thickness(2);
+            var segPanel = new StackPanel { Orientation = Orientation.Horizontal };
+
+            _modeTranslatedBtn = MakeSegButton("译文");
+            _modeBilingualBtn = MakeSegButton("双语");
+            _modeOriginalBtn = MakeSegButton("原文");
+            segPanel.Children.Add(_modeTranslatedBtn);
+            segPanel.Children.Add(_modeBilingualBtn);
+            segPanel.Children.Add(_modeOriginalBtn);
+            segBorder.Child = segPanel;
+
+            _retryBtn = MakeIconButton("↻");
+            _copyBtn = MakeIconButton("复制");
+            var closeBtn = MakeIconButton("×");
+
+            _modeTranslatedBtn.Click += delegate { SwitchMode("translated"); };
+            _modeBilingualBtn.Click += delegate { SwitchMode("bilingual"); };
+            _modeOriginalBtn.Click += delegate { SwitchMode("original"); };
+            _retryBtn.Click += delegate { if (RetryRequested != null) RetryRequested(); };
+            _copyBtn.Click += delegate
+            {
+                try
+                {
+                    string txt = BuildCopyText();
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        Clipboard.SetText(txt);
+                        _copyBtn.Content = "已复制";
+                        var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1400) };
+                        t.Tick += delegate { _copyBtn.Content = "复制"; t.Stop(); };
+                        t.Start();
+                    }
+                }
+                catch { }
+            };
+            closeBtn.Click += delegate { Hide(); };
+
+            actionsPanel.Children.Add(segBorder);
+            actionsPanel.Children.Add(_retryBtn);
+            actionsPanel.Children.Add(_copyBtn);
+            actionsPanel.Children.Add(closeBtn);
+            headerBar.Children.Add(actionsPanel);
+
+            _titleText = new TextBlock();
+            _titleText.Text = "Thread-MT";
+            _titleText.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            _titleText.FontSize = 12.5;
+            _titleText.FontWeight = FontWeights.SemiBold;
+            _titleText.Foreground = new SolidColorBrush(Color.FromRgb(23, 26, 33));
+            _titleText.VerticalAlignment = VerticalAlignment.Center;
+            headerBar.Children.Add(_titleText);
+
+            Grid.SetRow(headerBorder, 0);
+            rootGrid.Children.Add(headerBorder);
+
+            // Scrollable editorial content host
+            var scroll = new ScrollViewer();
+            scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            scroll.MaxHeight = 390;
+            scroll.Padding = new Thickness(14, 12, 14, 14);
+
+            _contentHost = new StackPanel();
+            _contentHost.Orientation = Orientation.Vertical;
+            scroll.Content = _contentHost;
+
+            Grid.SetRow(scroll, 1);
+            rootGrid.Children.Add(scroll);
+
+            // Footer meta bar
+            var footBorder = new Border();
+            footBorder.CornerRadius = new CornerRadius(0, 0, 16, 16);
+            footBorder.Background = new SolidColorBrush(Color.FromRgb(248, 249, 251));
+            footBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(234, 238, 245));
+            footBorder.BorderThickness = new Thickness(0, 1, 0, 0);
+            footBorder.Padding = new Thickness(14, 7, 14, 7);
+
+            _metaText = new TextBlock();
+            _metaText.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            _metaText.FontSize = 11;
+            _metaText.Foreground = new SolidColorBrush(Color.FromRgb(100, 110, 128));
+            footBorder.Child = _metaText;
+
+            Grid.SetRow(footBorder, 2);
+            rootGrid.Children.Add(footBorder);
+
+            outer.Child = rootGrid;
+            Content = outer;
+
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape) Hide();
+            };
+
+            SourceInitialized += delegate
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                int ex = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
+                NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE, ex | NativeMethods.WS_EX_TOOLWINDOW);
+            };
+        }
+
+        private static Button MakeSegButton(string text)
+        {
+            var b = new Button();
+            b.Content = text;
+            b.Padding = new Thickness(9, 2, 9, 3);
+            b.FontSize = 11;
+            b.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            b.Cursor = Cursors.Hand;
+            b.BorderThickness = new Thickness(0);
+            b.Background = Brushes.Transparent;
+            b.Foreground = new SolidColorBrush(Color.FromRgb(82, 91, 108));
+            return b;
+        }
+
+        private static Button MakeIconButton(string text)
+        {
+            var b = new Button();
+            b.Content = text;
+            b.Margin = new Thickness(5, 0, 0, 0);
+            b.Padding = new Thickness(7, 2, 7, 3);
+            b.FontSize = 11;
+            b.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            b.Cursor = Cursors.Hand;
+            b.Background = Brushes.Transparent;
+            b.Foreground = new SolidColorBrush(Color.FromRgb(82, 91, 108));
+            b.BorderBrush = new SolidColorBrush(Color.FromRgb(218, 224, 234));
+            b.BorderThickness = new Thickness(1);
+            return b;
+        }
+
+        public string CurrentMode { get { return _displayMode; } }
+
+        private void SwitchMode(string mode)
+        {
+            _displayMode = mode;
+            RenderBody();
+            if (ModeChanged != null) ModeChanged(mode);
+        }
+
+        private string BuildCopyText()
+        {
+            if (_payload == null || !_payload.Ok) return "";
+            if (_displayMode == "original") return _payload.OriginalText;
+            if (_displayMode == "bilingual")
+            {
+                List<AlignedPair> pairs = BilingualAligner.Align(_payload.OriginalText, _payload.TranslatedText);
+                var sb = new StringBuilder();
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    if (i > 0) sb.Append("\n\n");
+                    sb.Append(pairs[i].Translated);
+                    sb.Append("\n");
+                    sb.Append(pairs[i].Original);
+                }
+                return sb.ToString();
+            }
+            return _payload.TranslatedText;
+        }
+
+        public void ShowLoading(string headerText)
+        {
+            _payload = null;
+            Width = 480;
+            _titleText.Text = "Thread-MT · " + headerText;
+            _contentHost.Children.Clear();
+            var tb = new TextBlock();
+            tb.Text = "正在按需调用翻译引擎...";
+            tb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+            tb.FontSize = 13;
+            tb.Foreground = new SolidColorBrush(Color.FromRgb(82, 91, 108));
+            _contentHost.Children.Add(tb);
+            _metaText.Text = "Zero-Invasion Overlay · Translating on demand";
+            UpdateModeStyles();
+            if (!IsVisible) Show();
+        }
+
+        public void ShowResult(string headerText, TranslationPayload payload, string preferredMode)
+        {
+            _payload = payload;
+            _displayMode = (preferredMode == "bilingual") ? "bilingual" : "translated";
+            _titleText.Text = "Thread-MT · " + headerText;
+
+            if (!payload.Ok)
+            {
+                Width = 480;
+                _contentHost.Children.Clear();
+                var errTb = new TextBlock();
+                errTb.TextWrapping = TextWrapping.Wrap;
+                errTb.FontSize = 12.5;
+                errTb.Foreground = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+                errTb.Text = "翻译失败：" + payload.Error;
+                _contentHost.Children.Add(errTb);
+                _metaText.Text = "请在 Thread-MT 设置页检查引擎配置或网络";
+            }
+            else
+            {
+                RenderBody();
+                string speed = payload.FromCache
+                    ? "cache"
+                    : (payload.ElapsedMs / 1000.0).ToString("0.00") + "s";
+                string vram = string.IsNullOrEmpty(payload.VramAction) ? "" : (" · " + payload.VramAction);
+                string fullFlag = payload.MatchedFromTranscript ? " · 完整全文匹配" : "";
+                _metaText.Text = payload.Provider + "/" + payload.Model + " · " + speed + vram + fullFlag;
+            }
+            if (!IsVisible) Show();
+        }
+
+        private void RenderBody()
+        {
+            UpdateModeStyles();
+            _contentHost.Children.Clear();
+            if (_payload == null || !_payload.Ok) return;
+
+            if (_displayMode == "bilingual")
+            {
+                Width = Math.Min(700, SystemParameters.WorkArea.Width - 40);
+                List<AlignedPair> pairs = BilingualAligner.Align(_payload.OriginalText, _payload.TranslatedText);
+
+                // Subtle column headers
+                var colHead = new Grid { Margin = new Thickness(8, 0, 8, 6) };
+                colHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                colHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var hLeft = new TextBlock
+                {
+                    Text = "译文",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(122, 131, 148))
+                };
+                var hRight = new TextBlock
+                {
+                    Text = "原文 (Native Thought)",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Margin = new Thickness(14, 0, 0, 0),
+                    Foreground = new SolidColorBrush(Color.FromRgb(122, 131, 148))
+                };
+                Grid.SetColumn(hLeft, 0);
+                Grid.SetColumn(hRight, 1);
+                colHead.Children.Add(hLeft);
+                colHead.Children.Add(hRight);
+                _contentHost.Children.Add(colHead);
+
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    AlignedPair pair = pairs[i];
+                    double ratio = pair.OrigVisualWidth / Math.Max(1.0, pair.TransVisualWidth);
+                    double transLineH = 21.5;
+                    double origLineH = 21.0;
+
+                    if (ratio > 1.18)
+                    {
+                        double t = Math.Min(1.0, (ratio - 1.18) / 0.55);
+                        transLineH = 21.5 + t * 5.0;
+                    }
+                    else if (ratio < 0.85)
+                    {
+                        double t = Math.Min(1.0, ((1.0 / ratio) - 1.18) / 0.55);
+                        origLineH = 21.0 + t * 5.0;
+                    }
+
+                    var rowBorder = new Border();
+                    rowBorder.CornerRadius = new CornerRadius(10);
+                    rowBorder.Padding = new Thickness(10, 9, 10, 9);
+                    rowBorder.Margin = new Thickness(0, 0, 0, 6);
+                    rowBorder.Background = (i % 2 == 0)
+                        ? new SolidColorBrush(Color.FromRgb(248, 249, 251))
+                        : Brushes.Transparent;
+
+                    var rowGrid = new Grid();
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                    var leftTb = new TextBlock();
+                    leftTb.Text = pair.Translated;
+                    leftTb.TextWrapping = TextWrapping.Wrap;
+                    leftTb.TextAlignment = TextAlignment.Justify;
+                    leftTb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+                    leftTb.FontSize = 13;
+                    leftTb.LineHeight = transLineH;
+                    leftTb.VerticalAlignment = VerticalAlignment.Center;
+                    leftTb.Padding = new Thickness(0, 0, 10, 0);
+                    leftTb.Foreground = new SolidColorBrush(Color.FromRgb(23, 26, 33));
+
+                    var rightWrap = new Border();
+                    rightWrap.BorderBrush = new SolidColorBrush(Color.FromRgb(228, 231, 238));
+                    rightWrap.BorderThickness = new Thickness(1, 0, 0, 0);
+                    rightWrap.Padding = new Thickness(12, 0, 0, 0);
+                    rightWrap.VerticalAlignment = VerticalAlignment.Center;
+
+                    var rightTb = new TextBlock();
+                    rightTb.Text = pair.Original;
+                    rightTb.TextWrapping = TextWrapping.Wrap;
+                    rightTb.TextAlignment = TextAlignment.Justify;
+                    rightTb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+                    rightTb.FontSize = 12.5;
+                    rightTb.LineHeight = origLineH;
+                    rightTb.Foreground = new SolidColorBrush(Color.FromRgb(82, 91, 108));
+                    rightWrap.Child = rightTb;
+
+                    Grid.SetColumn(leftTb, 0);
+                    Grid.SetColumn(rightWrap, 1);
+                    rowGrid.Children.Add(leftTb);
+                    rowGrid.Children.Add(rightWrap);
+                    rowBorder.Child = rowGrid;
+                    _contentHost.Children.Add(rowBorder);
+                }
+            }
+            else
+            {
+                Width = 490;
+                string raw = (_displayMode == "original") ? _payload.OriginalText : _payload.TranslatedText;
+                string[] paras = Regex.Split(raw.Replace("\r\n", "\n").Trim(), @"\n{2,}");
+                for (int i = 0; i < paras.Length; i++)
+                {
+                    var tb = new TextBlock();
+                    tb.Text = paras[i].Trim();
+                    tb.TextWrapping = TextWrapping.Wrap;
+                    tb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+                    tb.FontSize = 13.2;
+                    tb.LineHeight = 22.5;
+                    tb.Foreground = new SolidColorBrush(Color.FromRgb(23, 26, 33));
+                    tb.Margin = (i < paras.Length - 1) ? new Thickness(0, 0, 0, 10) : new Thickness(0);
+                    _contentHost.Children.Add(tb);
+                }
+            }
+        }
+
+        private void UpdateModeStyles()
+        {
+            SetActive(_modeTranslatedBtn, _displayMode == "translated");
+            SetActive(_modeBilingualBtn, _displayMode == "bilingual");
+            SetActive(_modeOriginalBtn, _displayMode == "original");
+        }
+
+        private static void SetActive(Button btn, bool active)
+        {
+            if (active)
+            {
+                btn.Background = new SolidColorBrush(Color.FromRgb(255, 255, 255));
+                btn.Foreground = new SolidColorBrush(Color.FromRgb(26, 86, 219));
+                btn.FontWeight = FontWeights.SemiBold;
+            }
+            else
+            {
+                btn.Background = Brushes.Transparent;
+                btn.Foreground = new SolidColorBrush(Color.FromRgb(82, 91, 108));
+                btn.FontWeight = FontWeights.Normal;
+            }
+        }
+    }
+
+    internal sealed class OverlayController
+    {
+        private readonly BridgeClient _bridge;
+        private readonly int _parentPid;
+        private readonly BadgeWindow _badge;
+        private readonly TranslationPopupWindow _popup;
+        private readonly Dispatcher _dispatcher;
+
+        private volatile bool _running = true;
+        private volatile bool _translating = false;
+        private string _placement = "beside";
+        private string _preferredDisplay = "translated";
+        private DetectedThought _activeThought;
+        private DetectedThought _popupThought;
+        private IntPtr _lastAgHwnd = IntPtr.Zero;
+        private Rect _lastHeaderRect = Rect.Empty;
+        private DateTime _lastHeartbeat = DateTime.MinValue;
+
+        public OverlayController(int port, string token, int parentPid, Dispatcher dispatcher)
+        {
+            _bridge = new BridgeClient(port, token);
+            _parentPid = parentPid;
+            _dispatcher = dispatcher;
+            _badge = new BadgeWindow();
+            _popup = new TranslationPopupWindow();
+
+            _badge.Clicked += delegate { TriggerTranslate(false); };
+            _popup.RetryRequested += delegate { TriggerTranslate(true); };
+            _popup.ModeChanged += delegate
+            {
+                if (_popupThought != null) PositionPopup(_popupThought);
+            };
+        }
+
+        public void Start()
+        {
+            var scanThread = new Thread(ScanLoop);
+            scanThread.IsBackground = true;
+            scanThread.SetApartmentState(ApartmentState.MTA);
+            scanThread.Start();
+        }
+
+        private void TriggerTranslate(bool forceRefresh)
+        {
+            if (_translating) return;
+
+            DetectedThought initialTarget = _activeThought ?? _popupThought;
+            if (initialTarget == null) return;
+
+            _popupThought = initialTarget;
+            _translating = true;
+
+            _dispatcher.BeginInvoke(new Action(delegate
+            {
+                _badge.SetLabel("...", true);
+                PositionPopup(initialTarget);
+                _popup.ShowLoading(initialTarget.HeaderText);
+            }));
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                DetectedThought target = initialTarget;
+                if (forceRefresh && _lastAgHwnd != IntPtr.Zero)
+                {
+                    string err;
+                    List<DetectedThought> freshList = UiaScanner.ScanWindow(_lastAgHwnd, out err);
+                    if (freshList.Count > 0)
+                    {
+                        DetectedThought best = freshList[freshList.Count - 1];
+                        double bestY = double.MaxValue;
+                        for (int i = 0; i < freshList.Count; i++)
+                        {
+                            double d = Math.Abs(freshList[i].HeaderRect.Top - initialTarget.HeaderRect.Top);
+                            if (d < bestY)
+                            {
+                                bestY = d;
+                                best = freshList[i];
+                            }
+                        }
+                        target = best;
+                        _activeThought = target;
+                        _popupThought = target;
+                    }
+                }
+
+                TranslationPayload res = _bridge.TranslateSnippet(target.Snippet, forceRefresh);
+                _translating = false;
+                _dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _badge.SetLabel("译", false);
+                    _popup.ShowResult(target.HeaderText, res, _preferredDisplay);
+                    PositionPopup(target);
+                }));
+            });
+        }
+
+        private Point DeviceToDip(double px, double py, Visual referenceVisual)
+        {
+            PresentationSource src = PresentationSource.FromVisual(referenceVisual);
+            if (src != null && src.CompositionTarget != null)
+            {
+                Matrix m = src.CompositionTarget.TransformFromDevice;
+                return m.Transform(new Point(px, py));
+            }
+            return new Point(px, py);
+        }
+
+        private void PositionBadge(DetectedThought thought)
+        {
+            if (!_badge.IsVisible)
+            {
+                _badge.Left = -2000;
+                _badge.Top = -2000;
+                _badge.Show();
+            }
+
+            Point leftTop = DeviceToDip(thought.HeaderRect.Left, thought.HeaderRect.Top, _badge);
+            Point rightBottom = DeviceToDip(thought.HeaderRect.Right, thought.HeaderRect.Bottom, _badge);
+            double dipWidth = Math.Max(0, rightBottom.X - leftTop.X);
+            double badgeHeight = _badge.ActualHeight > 0 ? _badge.ActualHeight : 30;
+            double centerY = (leftTop.Y + rightBottom.Y) / 2.0 - badgeHeight / 2.0;
+
+            // Anchor snugly right after "Thought for XXs v" text instead of drifting to full-row right edge
+            double estimatedTextDipW = Math.Max(102.0, thought.HeaderText.Length * 7.8 + 26.0);
+            double anchorOffset = Math.Min(dipWidth, estimatedTextDipW);
+            double targetLeft = leftTop.X + anchorOffset + 10.0;
+
+            double maxLeft = SystemParameters.WorkArea.Right - 72;
+            if (targetLeft > maxLeft) targetLeft = maxLeft;
+
+            _badge.Left = targetLeft;
+            _badge.Top = Math.Max(SystemParameters.WorkArea.Top + 4, centerY);
+        }
+
+        private void PositionPopup(DetectedThought thought)
+        {
+            Visual refVis = _popup.IsVisible ? (Visual)_popup : (Visual)_badge;
+            Point cTopLeft = DeviceToDip(thought.ContentRect.Left, thought.ContentRect.Top, refVis);
+            Point cBottomRight = DeviceToDip(thought.ContentRect.Right, thought.ContentRect.Bottom, refVis);
+
+            double screenLeft = SystemParameters.WorkArea.Left;
+            double screenTop = SystemParameters.WorkArea.Top;
+            double screenRight = SystemParameters.WorkArea.Right;
+            double screenBottom = SystemParameters.WorkArea.Bottom;
+
+            double popupW = _popup.Width;
+            double left;
+            double top;
+
+            if (_placement == "cover" && _popup.CurrentMode != "bilingual")
+            {
+                _popup.Width = Math.Max(380, Math.Min(680, cBottomRight.X - cTopLeft.X + 36));
+                popupW = _popup.Width;
+                left = cTopLeft.X - 12;
+                top = cTopLeft.Y - 12;
+            }
+            else
+            {
+                if (cBottomRight.X + 16 + popupW <= screenRight)
+                {
+                    left = cBottomRight.X + 14;
+                    top = cTopLeft.Y - 10;
+                }
+                else
+                {
+                    left = cTopLeft.X;
+                    top = cBottomRight.Y + 8;
+                }
+            }
+
+            if (left + popupW > screenRight - 10) left = screenRight - popupW - 10;
+            if (left < screenLeft + 10) left = screenLeft + 10;
+            if (top + 380 > screenBottom) top = Math.Max(screenTop + 12, screenBottom - 440);
+            if (top < screenTop + 10) top = screenTop + 10;
+
+            _popup.Left = left;
+            _popup.Top = top;
+        }
+
+        private bool IsParentAlive()
+        {
+            if (_parentPid <= 0) return true;
+            try
+            {
+                Process p = Process.GetProcessById(_parentPid);
+                return !p.HasExited;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool IsOwnOverlayForeground(IntPtr fg)
+        {
+            bool match = false;
+            _dispatcher.Invoke(new Action(delegate
+            {
+                IntPtr bHwnd = new WindowInteropHelper(_badge).Handle;
+                IntPtr pHwnd = new WindowInteropHelper(_popup).Handle;
+                match = (fg != IntPtr.Zero && (fg == bHwnd || fg == pHwnd));
+            }));
+            return match;
+        }
+
+        private void ScanLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    if (!IsParentAlive())
+                    {
+                        _running = false;
+                        _dispatcher.BeginInvoke(new Action(delegate { Application.Current.Shutdown(); }));
+                        return;
+                    }
+
+                    IntPtr fg = NativeMethods.GetForegroundWindow();
+                    bool ownFg = IsOwnOverlayForeground(fg);
+                    bool agFg = !ownFg && UiaScanner.IsAntigravityHandle(fg);
+
+                    int foundCount = 0;
+                    string scanErr = null;
+
+                    if (agFg)
+                    {
+                        _lastAgHwnd = fg;
+                        List<DetectedThought> thoughts = UiaScanner.ScanWindow(fg, out scanErr);
+                        foundCount = thoughts.Count;
+
+                        if (thoughts.Count > 0)
+                        {
+                            NativeMethods.POINT pt;
+                            NativeMethods.GetCursorPos(out pt);
+                            DetectedThought chosen = thoughts[thoughts.Count - 1];
+                            double bestDist = double.MaxValue;
+                            for (int i = 0; i < thoughts.Count; i++)
+                            {
+                                Rect cr = thoughts[i].ContentRect;
+                                double midY = (thoughts[i].HeaderRect.Top + cr.Bottom) / 2.0;
+                                double d = Math.Abs(pt.Y - midY);
+                                if (d < bestDist)
+                                {
+                                    bestDist = d;
+                                    chosen = thoughts[i];
+                                }
+                            }
+
+                            bool movedRapidly = !_lastHeaderRect.IsEmpty &&
+                                (Math.Abs(_lastHeaderRect.Top - chosen.HeaderRect.Top) > 18);
+                            _lastHeaderRect = chosen.HeaderRect;
+                            _activeThought = chosen;
+
+                            _dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (movedRapidly)
+                                {
+                                    if (_badge.IsVisible) _badge.Hide();
+                                }
+                                else
+                                {
+                                    PositionBadge(chosen);
+                                }
+                            }));
+                        }
+                        else
+                        {
+                            _activeThought = null;
+                            _lastHeaderRect = Rect.Empty;
+                            _dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (_badge.IsVisible) _badge.Hide();
+                            }));
+                        }
+                    }
+                    else if (!ownFg)
+                    {
+                        _activeThought = null;
+                        _lastHeaderRect = Rect.Empty;
+                        _dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            if (_badge.IsVisible) _badge.Hide();
+                            if (_popup.IsVisible && !_translating) _popup.Hide();
+                        }));
+                    }
+
+                    if ((DateTime.UtcNow - _lastHeartbeat).TotalMilliseconds >= 2000)
+                    {
+                        _lastHeartbeat = DateTime.UtcNow;
+                        var hb = _bridge.PostHeartbeat(agFg || ownFg, foundCount, scanErr);
+                        if (hb != null)
+                        {
+                            if (hb.ContainsKey("enabled") && !Convert.ToBoolean(hb["enabled"]))
+                            {
+                                _running = false;
+                                _dispatcher.BeginInvoke(new Action(delegate { Application.Current.Shutdown(); }));
+                                return;
+                            }
+                            if (hb.ContainsKey("placement") && hb["placement"] != null)
+                            {
+                                _placement = Convert.ToString(hb["placement"]);
+                            }
+                            if (hb.ContainsKey("defaultDisplayAfterTranslate") && hb["defaultDisplayAfterTranslate"] != null)
+                            {
+                                _preferredDisplay = Convert.ToString(hb["defaultDisplayAfterTranslate"]);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                Thread.Sleep(380);
+            }
+        }
+    }
+
+    public static class Program
+    {
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            int port = 0;
+            string token = "";
+            int parentPid = 0;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a.StartsWith("--port=")) int.TryParse(a.Substring(7), out port);
+                else if (a.StartsWith("--token=")) token = a.Substring(8);
+                else if (a.StartsWith("--parent-pid=")) int.TryParse(a.Substring(13), out parentPid);
+            }
+
+            if (port <= 0 || string.IsNullOrEmpty(token))
+            {
+                return;
+            }
+
+            try
+            {
+                NativeMethods.SetProcessDpiAwarenessContext(NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            catch
+            {
+                try { NativeMethods.SetProcessDPIAware(); } catch { }
+            }
+
+            bool createdNew;
+            using (var stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, "Local\\ThreadMT_Overlay_StopSignal"))
+            {
+                Mutex mutex = new Mutex(true, "Local\\ThreadMT_Overlay_Singleton", out createdNew);
+                if (!createdNew)
+                {
+                    stopEvent.Set();
+                    try
+                    {
+                        if (!mutex.WaitOne(3000))
+                        {
+                            mutex.Dispose();
+                            return;
+                        }
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                    }
+                    stopEvent.Reset();
+                }
+
+                try
+                {
+                    var app = new Application();
+                    app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+                    var stopWatcher = new Thread(delegate()
+                    {
+                        stopEvent.WaitOne();
+                        try
+                        {
+                            app.Dispatcher.BeginInvoke(new Action(delegate { app.Shutdown(); }));
+                        }
+                        catch
+                        {
+                        }
+                    });
+                    stopWatcher.IsBackground = true;
+                    stopWatcher.Start();
+
+                    app.Startup += delegate
+                    {
+                        var ctrl = new OverlayController(port, token, parentPid, app.Dispatcher);
+                        ctrl.Start();
+                    };
+                    app.Run();
+                }
+                finally
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                    mutex.Dispose();
+                }
+            }
+        }
+    }
+}

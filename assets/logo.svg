@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="tm-bg" x1="16" y1="14" x2="112" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="tm-thread" x1="28" y1="36" x2="100" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CCFBF1"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#tm-bg)"/>
+  <path d="M36 42C36 37.5817 39.5817 34 44 34H84C88.4183 34 92 37.5817 92 42V50C92 54.4183 88.4183 58 84 58H54C49.5817 58 46 61.5817 46 66V68C46 72.4183 49.5817 76 54 76H84C88.4183 76 92 79.5817 92 84V86C92 90.4183 88.4183 94 84 94H44" stroke="url(#tm-thread)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="44" cy="46" r="5" fill="#FFFFFF"/>
+  <circle cx="84" cy="84" r="5" fill="#99F6E4"/>
+  <path d="M76 42L84 50M84 42L76 50" stroke="#A5F3FC" stroke-width="3.2" stroke-linecap="round"/>
+</svg>

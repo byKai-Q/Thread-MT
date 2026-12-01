@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "thread-mt": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.cjs"
+      ],
+      "env": {
+        "THREAD_MT_APP_HTML": "${PLUGIN_ROOT}/dist/app.html",
+        "THREAD_MT_OVERLAY_EXE": "${PLUGIN_ROOT}/dist/thread-mt-overlay.exe",
+        "THREAD_MT_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

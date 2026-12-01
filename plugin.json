@@ -1,0 +1,22 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "thread-mt",
+  "displayName": "Thread-MT",
+  "version": "1.2.0",
+  "description": "Zero-invasion on-demand Chain-of-Thought translator for Google Antigravity. Native floating badge overlay, editorial bilingual archive, and 0-VRAM idle Ollama auto-unload.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "byKai-Q",
+    "url": "https://github.com/byKai-Q"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/byKai-Q/Thread-MT.git"
+  },
+  "homepage": "https://github.com/byKai-Q/Thread-MT",
+  "suggestedPrompts": [
+    "Open Thread-MT Chain-of-Thought translator",
+    "Inspect current conversation thought traces in Thread-MT",
+    "Check local Ollama translation models and VRAM status"
+  ]
+}

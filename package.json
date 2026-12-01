@@ -1,0 +1,23 @@
+{
+  "name": "thread-mt",
+  "version": "1.0.0",
+  "description": "Zero-invasion on-demand Chain-of-Thought translator MCP App for Google Antigravity — local Ollama (0-VRAM idle auto-unload), public channels, and custom APIs.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "build:install": "node scripts/build.mjs --install"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "preact": "^10.26.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.2"
+  }
+}
