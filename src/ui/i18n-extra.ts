@@ -26,6 +26,16 @@ export interface ExtraStrings {
   noMatch: (q: string) => string;
   cacheCountLabel: (n: number) => string;
   close: string;
+  versionTitle: string;
+  checkUpdate: string;
+  checkingUpdate: string;
+  upToDate: (v: string) => string;
+  updateAvailable: (latest: string, current: string) => string;
+  downloadUpdate: string;
+  downloadingUpdate: string;
+  skipUpdate: string;
+  viewOnGithub: string;
+  updateDone: (v: string) => string;
 }
 
 const ZH_CN: ExtraStrings = {
@@ -52,6 +62,16 @@ const ZH_CN: ExtraStrings = {
   noMatch: (q) => `没有找到包含「${q}」的思考`,
   cacheCountLabel: (n) => `本机已缓存 ${n} 条译文`,
   close: "关闭",
+  versionTitle: "版本与更新",
+  checkUpdate: "检查更新",
+  checkingUpdate: "检查中...",
+  upToDate: (v) => `已是最新版本 (v${v})`,
+  updateAvailable: (latest, current) => `发现新版本 v${latest}（当前 v${current}）`,
+  downloadUpdate: "下载并更新",
+  downloadingUpdate: "正在下载更新...",
+  skipUpdate: "暂不更新",
+  viewOnGithub: "前往 GitHub",
+  updateDone: (v) => `已更新到 v${v}，重新打开面板即可加载新版`,
 };
 
 const ZH_TW: ExtraStrings = {
@@ -79,6 +99,16 @@ const ZH_TW: ExtraStrings = {
   noMatch: (q) => `找不到包含「${q}」的思考`,
   cacheCountLabel: (n) => `本機已快取 ${n} 條譯文`,
   close: "關閉",
+  versionTitle: "版本與更新",
+  checkUpdate: "檢查更新",
+  checkingUpdate: "檢查中...",
+  upToDate: (v) => `已是最新版本 (v${v})`,
+  updateAvailable: (latest, current) => `發現新版本 v${latest}（目前 v${current}）`,
+  downloadUpdate: "下載並更新",
+  downloadingUpdate: "正在下載更新...",
+  skipUpdate: "暫不更新",
+  viewOnGithub: "前往 GitHub",
+  updateDone: (v) => `已更新至 v${v}，重新開啟面板即可載入新版`,
 };
 
 const EN: ExtraStrings = {
@@ -105,6 +135,16 @@ const EN: ExtraStrings = {
   noMatch: (q) => `No thoughts match “${q}”`,
   cacheCountLabel: (n) => `${n} translations cached locally`,
   close: "Close",
+  versionTitle: "Version & updates",
+  checkUpdate: "Check for updates",
+  checkingUpdate: "Checking...",
+  upToDate: (v) => `You're up to date (v${v})`,
+  updateAvailable: (latest, current) => `New version v${latest} available (current v${current})`,
+  downloadUpdate: "Download & update",
+  downloadingUpdate: "Updating...",
+  skipUpdate: "Not now",
+  viewOnGithub: "View on GitHub",
+  updateDone: (v) => `Updated to v${v}. Reopen Thread-MT to load the new build.`,
 };
 
 const JA: ExtraStrings = {
@@ -131,6 +171,16 @@ const JA: ExtraStrings = {
   noMatch: (q) => `「${q}」に一致する思考はありません`,
   cacheCountLabel: (n) => `${n} 件の訳文をローカル保存中`,
   close: "閉じる",
+  versionTitle: "バージョンと更新",
+  checkUpdate: "更新を確認",
+  checkingUpdate: "確認中...",
+  upToDate: (v) => `最新バージョンです (v${v})`,
+  updateAvailable: (latest, current) => `新バージョン v${latest} が利用可能（現在 v${current}）`,
+  downloadUpdate: "ダウンロードして更新",
+  downloadingUpdate: "更新をダウンロード中...",
+  skipUpdate: "今はしない",
+  viewOnGithub: "GitHub で見る",
+  updateDone: (v) => `v${v} へ更新完了。パネルを開き直すと反映されます。`,
 };
 
 const KO: ExtraStrings = {
@@ -157,6 +207,16 @@ const KO: ExtraStrings = {
   noMatch: (q) => `“${q}”와 일치하는 사고가 없습니다`,
   cacheCountLabel: (n) => `로컬에 ${n}개 번역 캐시됨`,
   close: "닫기",
+  versionTitle: "버전 및 업데이트",
+  checkUpdate: "업데이트 확인",
+  checkingUpdate: "확인 중...",
+  upToDate: (v) => `최신 버전입니다 (v${v})`,
+  updateAvailable: (latest, current) => `새 버전 v${latest} 출시 (현재 v${current})`,
+  downloadUpdate: "다운로드 및 업데이트",
+  downloadingUpdate: "업데이트 중...",
+  skipUpdate: "나중에",
+  viewOnGithub: "GitHub에서 보기",
+  updateDone: (v) => `v${v} 업데이트 완료. 패널을 다시 열면 적용됩니다.`,
 };
 
 export function getExtraStrings(locale: Locale): ExtraStrings {

@@ -10,6 +10,27 @@ export type TranslationStyle = "natural" | "faithful" | "concise" | "custom";
 
 export type OverlayPlacement = "beside" | "cover";
 
+export interface UpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  repoUrl: string;
+  releaseUrl: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface UpdateApplyResult {
+  ok: boolean;
+  updatedVersion?: string;
+  updatedFiles?: string[];
+  message?: string;
+  error?: string;
+}
+
 export interface OverlayRuntimeStatus {
   supported: boolean;
   platform: string;

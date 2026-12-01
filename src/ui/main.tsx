@@ -22,8 +22,10 @@ import {
   type TranslationRecord,
   type TranslationStyle,
   type UiLang,
+  type UpdateApplyResult,
+  type UpdateCheckResult,
 } from "../shared/types";
-import { alignParagraphPairs, computeStretchStyle } from "./bilingual";
+import { alignParagraphPairs } from "./bilingual";
 import { getUiStrings, resolveUiLocale } from "./i18n";
 import { getExtraStrings } from "./i18n-extra";
 import {
@@ -50,6 +52,7 @@ interface StateSnapshot {
   thoughts: ThoughtEntry[];
   cacheCount: number;
   overlayStatus?: OverlayRuntimeStatus;
+  currentVersion?: string;
   brainDir: string;
   dataDir: string;
   serverTime: string;
@@ -116,46 +119,27 @@ function renderHighlighted(text: string, query: string): ComponentChildren {
 function BilingualView({
   original,
   translated,
-  translatedLabel,
-  originalLabel,
   highlightQuery,
 }: {
   original: string;
   translated: string;
-  translatedLabel: string;
-  originalLabel: string;
   highlightQuery: string;
 }) {
   const pairs = useMemo(() => alignParagraphPairs(original, translated), [original, translated]);
 
   return (
     <div class="tm-bi tm-swap">
-      <div class="tm-bi-head">
-        <span>{translatedLabel}</span>
-        <span>{originalLabel}</span>
-      </div>
-      {pairs.map((pair) => {
-        const transStyle = computeStretchStyle("translated", pair);
-        const origStyle = computeStretchStyle("original", pair);
-        return (
-          <div key={pair.index} class="tm-bi-row">
-            <div class="tm-bi-cell" style={transStyle}>
-              {pairs.length > 1 && (
-                <span class="tm-bi-idx">{String(pair.index).padStart(2, "0")}</span>
-              )}
-              {renderHighlighted(pair.translated, highlightQuery)}
-            </div>
-            <div class="tm-bi-cell orig" style={origStyle}>
-              {renderHighlighted(pair.original, highlightQuery)}
-            </div>
-          </div>
-        );
-      })}
+      {pairs.map((pair) => (
+        <div key={pair.index} class="tm-bi-pair">
+          <div class="tm-bi-trans">{renderHighlighted(pair.translated, highlightQuery)}</div>
+          <div class="tm-bi-orig">{renderHighlighted(pair.original, highlightQuery)}</div>
+        </div>
+      ))}
     </div>
   );
 }
 
-const mcpApp = new App({ name: "Thread-MT", version: "1.2.0" }, {});
+const mcpApp = new App({ name: "Thread-MT", version: "1.3.1" }, {});
 
 function ThreadMtApp() {
   const [connected, setConnected] = useState(false);
@@ -169,6 +153,11 @@ function ThreadMtApp() {
   const [thoughts, setThoughts] = useState<ThoughtEntry[]>([]);
   const [cacheCount, setCacheCount] = useState<number>(0);
   const [overlayStatus, setOverlayStatus] = useState<OverlayRuntimeStatus | null>(null);
+  const [currentVersion, setCurrentVersion] = useState<string>("1.3.1");
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
 
   const [translations, setTranslations] = useState<Record<string, TranslationRecord>>({});
   const [displayModes, setDisplayModes] = useState<Record<string, DisplayMode>>({});
@@ -241,6 +230,9 @@ function ThreadMtApp() {
     }
     if (snap.overlayStatus) {
       setOverlayStatus(snap.overlayStatus);
+    }
+    if (snap.currentVersion) {
+      setCurrentVersion(snap.currentVersion);
     }
     if (Array.isArray(snap.thoughts)) {
       setThoughts(snap.thoughts);
@@ -516,6 +508,57 @@ function ThreadMtApp() {
     setDisplayModes({});
     showToast(t.cacheCleared);
   }, [showToast, t.cacheCleared]);
+
+  const handleCheckUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    setUpdateDismissed(false);
+    try {
+      const res = await mcpApp.callServerTool({ name: "tm_check_update", arguments: {} });
+      const payload = res.structuredContent as unknown as UpdateCheckResult | undefined;
+      if (payload) {
+        setUpdateCheck(payload);
+        if (payload.ok && !payload.hasUpdate) {
+          showToast(tx.upToDate(payload.currentVersion));
+        }
+      }
+    } catch (err) {
+      setUpdateCheck({
+        ok: false,
+        currentVersion,
+        latestVersion: currentVersion,
+        hasUpdate: false,
+        repoUrl: "https://github.com/byKai-Q/Thread-MT",
+        releaseUrl: "https://github.com/byKai-Q/Thread-MT",
+        checkedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [currentVersion, showToast, tx]);
+
+  const handleApplyUpdate = useCallback(async () => {
+    setApplyingUpdate(true);
+    try {
+      const res = await mcpApp.callServerTool({
+        name: "tm_apply_update",
+        arguments: { ref: "main" },
+      });
+      const payload = res.structuredContent as unknown as UpdateApplyResult | undefined;
+      if (payload?.ok) {
+        const ver = payload.updatedVersion || updateCheck?.latestVersion || currentVersion;
+        setCurrentVersion(ver);
+        setUpdateCheck((prev) =>
+          prev ? { ...prev, currentVersion: ver, latestVersion: ver, hasUpdate: false } : prev,
+        );
+        showToast(tx.updateDone(ver));
+      } else {
+        showToast(payload?.error || "Update failed");
+      }
+    } finally {
+      setApplyingUpdate(false);
+    }
+  }, [currentVersion, showToast, tx, updateCheck]);
 
   const handleCopyText = useCallback(
     async (cardId: string, text: string) => {
@@ -1560,6 +1603,100 @@ function ThreadMtApp() {
                 <div class="tm-group">
                   <div class="tm-row">
                     <div>
+                      <div class="tm-row-title">{tx.versionTitle}</div>
+                      <div class="tm-row-desc">
+                        <span class="mono">v{currentVersion}</span>
+                        {updateCheck && updateCheck.ok && !updateCheck.hasUpdate && (
+                          <span> · {tx.upToDate(updateCheck.currentVersion)}</span>
+                        )}
+                        {updateCheck && !updateCheck.ok && updateCheck.error && (
+                          <span style={{ color: "var(--c-err)" }}> · {updateCheck.error}</span>
+                        )}
+                      </div>
+                    </div>
+                    <div class="tm-row-control">
+                      <button
+                        type="button"
+                        class="btn btn-line btn-sm"
+                        disabled={checkingUpdate || applyingUpdate}
+                        onClick={() => void handleCheckUpdate()}
+                      >
+                        {checkingUpdate ? (
+                          <span class="tm-spin" />
+                        ) : (
+                          <IconRefresh size={12} />
+                        )}
+                        <span>{checkingUpdate ? tx.checkingUpdate : tx.checkUpdate}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {updateCheck && updateCheck.ok && updateCheck.hasUpdate && !updateDismissed && (
+                    <div class="tm-row stack" style={{ background: "var(--c-accent-soft)" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 12,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div>
+                          <div class="tm-row-title" style={{ color: "var(--c-accent-ink)" }}>
+                            {tx.updateAvailable(updateCheck.latestVersion, updateCheck.currentVersion)}
+                          </div>
+                          {updateCheck.releaseNotes && (
+                            <div class="tm-row-desc" style={{ whiteSpace: "pre-wrap" }}>
+                              {updateCheck.releaseNotes}
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            disabled={applyingUpdate}
+                            onClick={() => setUpdateDismissed(true)}
+                          >
+                            {tx.skipUpdate}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-line btn-sm"
+                            disabled={applyingUpdate}
+                            onClick={() => {
+                              try {
+                                void mcpApp.openLink({ url: updateCheck.releaseUrl });
+                              } catch {
+                                window.open(updateCheck.releaseUrl, "_blank");
+                              }
+                            }}
+                          >
+                            {tx.viewOnGithub}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-accent btn-sm"
+                            disabled={applyingUpdate}
+                            onClick={() => void handleApplyUpdate()}
+                          >
+                            {applyingUpdate ? (
+                              <span class="tm-spin" />
+                            ) : (
+                              <IconDownload size={12} />
+                            )}
+                            <span>
+                              {applyingUpdate ? tx.downloadingUpdate : tx.downloadUpdate}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div class="tm-row">
+                    <div>
                       <div class="tm-row-title">{tx.cacheCountLabel(cacheCount)}</div>
                     </div>
                     <div class="tm-row-control">
@@ -1920,8 +2057,6 @@ function ThreadMtApp() {
                                       <BilingualView
                                         original={item.thinking}
                                         translated={tr.translatedText}
-                                        translatedLabel={t.translatedLabel}
-                                        originalLabel={t.originalLabel}
                                         highlightQuery={searchQuery}
                                       />
                                     ) : (

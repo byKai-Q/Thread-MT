@@ -171,6 +171,59 @@ namespace ThreadMtOverlay
             return groups;
         }
 
+        private static List<string> SplitSentences(string para)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(para)) return result;
+            string clean = para.Trim();
+            int start = 0;
+
+            for (int i = 0; i < clean.Length; i++)
+            {
+                char ch = clean[i];
+                char next = (i + 1 < clean.Length) ? clean[i + 1] : '\0';
+                char prev = (i > 0) ? clean[i - 1] : '\0';
+                bool isEnd = false;
+
+                if (ch == '。' || ch == '！' || ch == '？')
+                {
+                    if (next != '”' && next != '」' && next != '）' && next != ')') isEnd = true;
+                }
+                else if ((ch == '”' || ch == '」') && (prev == '。' || prev == '！' || prev == '？'))
+                {
+                    isEnd = true;
+                }
+                else if (ch == '.' || ch == '!' || ch == '?')
+                {
+                    bool spaceOrEnd = (next == '\0' || next == ' ' || next == '\n' || next == '\t');
+                    bool prevDigit = (prev >= '0' && prev <= '9');
+                    int sliceStart = Math.Max(0, i - 4);
+                    string before = clean.Substring(sliceStart, i - sliceStart + 1).ToLowerInvariant();
+                    bool isAbbrev = before.EndsWith("e.g.") || before.EndsWith("i.e.")
+                        || before.EndsWith("etc.") || before.EndsWith("vs.");
+                    if (spaceOrEnd && !(ch == '.' && (prevDigit || isAbbrev)))
+                    {
+                        isEnd = true;
+                    }
+                }
+
+                if (isEnd)
+                {
+                    string seg = clean.Substring(start, i - start + 1).Trim();
+                    if (seg.Length > 0) result.Add(seg);
+                    start = i + 1;
+                }
+            }
+
+            if (start < clean.Length)
+            {
+                string tail = clean.Substring(start).Trim();
+                if (tail.Length > 0) result.Add(tail);
+            }
+            if (result.Count == 0) result.Add(clean);
+            return result;
+        }
+
         public static List<AlignedPair> Align(string original, string translated)
         {
             List<string> orig = SplitParagraphs(original, false);
@@ -200,17 +253,37 @@ namespace ThreadMtOverlay
 
             int n = Math.Max(orig.Count, trans.Count);
             var pairs = new List<AlignedPair>();
+            int idx = 1;
             for (int i = 0; i < n; i++)
             {
                 string o = i < orig.Count ? orig[i] : "";
                 string t = i < trans.Count ? trans[i] : "";
-                var p = new AlignedPair();
-                p.Index = i + 1;
-                p.Original = o;
-                p.Translated = t;
-                p.OrigVisualWidth = Math.Max(1.0, EstimateVisualWidth(o));
-                p.TransVisualWidth = Math.Max(1.0, EstimateVisualWidth(t));
-                pairs.Add(p);
+                List<string> oSents = SplitSentences(o);
+                List<string> tSents = SplitSentences(t);
+
+                if (oSents.Count > 1 && oSents.Count == tSents.Count)
+                {
+                    for (int s = 0; s < oSents.Count; s++)
+                    {
+                        var p = new AlignedPair();
+                        p.Index = idx++;
+                        p.Original = oSents[s];
+                        p.Translated = tSents[s];
+                        p.OrigVisualWidth = Math.Max(1.0, EstimateVisualWidth(oSents[s]));
+                        p.TransVisualWidth = Math.Max(1.0, EstimateVisualWidth(tSents[s]));
+                        pairs.Add(p);
+                    }
+                }
+                else
+                {
+                    var p = new AlignedPair();
+                    p.Index = idx++;
+                    p.Original = o;
+                    p.Translated = t;
+                    p.OrigVisualWidth = Math.Max(1.0, EstimateVisualWidth(o));
+                    p.TransVisualWidth = Math.Max(1.0, EstimateVisualWidth(t));
+                    pairs.Add(p);
+                }
             }
             return pairs;
         }
@@ -349,7 +422,7 @@ namespace ThreadMtOverlay
             RegexOptions.Compiled | RegexOptions.IgnoreCase
         );
 
-        private static bool IsLikelyThoughtParagraph(string s)
+        private static bool IsLikelyThoughtParagraph(string s, bool preferEnglish)
         {
             if (string.IsNullOrWhiteSpace(s)) return false;
             string t = s.Trim();
@@ -357,21 +430,31 @@ namespace ThreadMtOverlay
             if (UiNoiseRegex.IsMatch(t)) return false;
             if (FileRefOnlyRegex.IsMatch(t)) return false;
 
-            // Require real sentence-like natural language (at least 4 words or 16+ CJK chars)
             int spaces = 0;
             int cjk = 0;
+            int latin = 0;
             for (int i = 0; i < t.Length; i++)
             {
                 char ch = t[i];
                 if (ch == ' ') spaces++;
                 else if (ch >= 0x4E00 && ch <= 0x9FFF) cjk++;
+                else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) latin++;
             }
-            return (spaces >= 4) || (cjk >= 16);
+
+            // When matching an English "Thought for Xs" block, never accidentally capture
+            // the agent's Chinese reply paragraphs below the thought card!
+            if (preferEnglish && cjk >= 6 && cjk > latin)
+            {
+                return false;
+            }
+
+            return (spaces >= 4 && latin >= 16) || (!preferEnglish && cjk >= 16);
         }
 
         private static void CollectTextFromSubtree(
             AutomationElement container,
             Rect winRect,
+            bool preferEnglish,
             List<Tuple<string, Rect>> output,
             HashSet<string> seen
         )
@@ -379,7 +462,6 @@ namespace ThreadMtOverlay
             if (container == null) return;
             try
             {
-                // Strictly read ControlType.Text (never Button/Hyperlink/MenuItem UI labels)
                 AutomationElementCollection textNodes = container.FindAll(
                     TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)
@@ -392,14 +474,14 @@ namespace ThreadMtOverlay
                         AutomationElement tn = textNodes[i];
                         if (tn == null) continue;
                         string name = tn.Current.Name;
-                        if (!IsLikelyThoughtParagraph(name)) continue;
+                        if (string.IsNullOrWhiteSpace(name)) continue;
                         string clean = name.Trim();
+                        if (ThoughtHeaderRegex.IsMatch(clean)) continue;
+                        if (!IsLikelyThoughtParagraph(clean, preferEnglish)) continue;
                         if (seen.Contains(clean)) continue;
 
                         Rect r = tn.Current.BoundingRectangle;
-                        // Even inside a scrolled pane, keep text that overlaps or sits inside the window
                         if (r.IsEmpty) continue;
-                        // Exclude bottom composer / model-picker area (bottom 120px of window)
                         if (r.Top > winRect.Bottom - 120) continue;
 
                         seen.Add(clean);
@@ -407,6 +489,30 @@ namespace ThreadMtOverlay
                     }
                     catch
                     {
+                    }
+                }
+
+                // Fallback: if Chromium virtualizes scrolled thought prose via TextPattern
+                if (output.Count == 0)
+                {
+                    object patObj;
+                    if (container.TryGetCurrentPattern(TextPattern.Pattern, out patObj) && patObj is TextPattern)
+                    {
+                        string rawDoc = ((TextPattern)patObj).DocumentRange.GetText(2000);
+                        if (!string.IsNullOrWhiteSpace(rawDoc))
+                        {
+                            Rect cr = container.Current.BoundingRectangle;
+                            string[] lines = Regex.Split(rawDoc.Replace("\r\n", "\n"), @"\n{2,}");
+                            for (int i = 0; i < lines.Length; i++)
+                            {
+                                string clean = lines[i].Trim();
+                                if (ThoughtHeaderRegex.IsMatch(clean)) continue;
+                                if (!IsLikelyThoughtParagraph(clean, preferEnglish)) continue;
+                                if (seen.Contains(clean)) continue;
+                                seen.Add(clean);
+                                output.Add(Tuple.Create(clean, cr));
+                            }
+                        }
                     }
                 }
             }
@@ -417,16 +523,53 @@ namespace ThreadMtOverlay
 
         private static List<Tuple<string, Rect>> ExtractThoughtBodyForHeader(
             AutomationElement headerEl,
-            Rect headerRect,
+            AutomationElement containerEl,
+            Rect titleRect,
             Rect winRect,
             double maxY,
+            bool preferEnglish,
             List<Tuple<string, Rect>> fallbackTextBlocks
         )
         {
             var matched = new List<Tuple<string, Rect>>();
             var seen = new HashSet<string>();
 
-            // Strategy 1 (Most accurate): Walk DOM hierarchy to the sibling right after the "Thought for Xs" button
+            // Strategy 0 (CRITICAL FIX for standalone / tall scrollable Thought cards):
+            // When the "Thought for Xs" UIA element or its wrapper container already encloses
+            // the expanded thought paragraphs (Height > 48px), extract directly from INSIDE it
+            // so we NEVER jump past the thought body into the assistant's reply below!
+            if (containerEl != null)
+            {
+                try
+                {
+                    Rect cr = containerEl.Current.BoundingRectangle;
+                    if (!cr.IsEmpty && cr.Height > 48)
+                    {
+                        CollectTextFromSubtree(containerEl, winRect, preferEnglish, matched, seen);
+                        if (matched.Count > 0) return matched;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            if (headerEl != null && headerEl != containerEl)
+            {
+                try
+                {
+                    Rect hr = headerEl.Current.BoundingRectangle;
+                    if (!hr.IsEmpty && hr.Height > 48)
+                    {
+                        CollectTextFromSubtree(headerEl, winRect, preferEnglish, matched, seen);
+                        if (matched.Count > 0) return matched;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            // Strategy 1: Walk DOM hierarchy to the immediate sibling container right after the header
             try
             {
                 TreeWalker walker = TreeWalker.ControlViewWalker;
@@ -435,23 +578,22 @@ namespace ThreadMtOverlay
                 {
                     AutomationElement sib = walker.GetNextSibling(current);
                     int sibSteps = 0;
-                    while (sib != null && sibSteps < 3)
+                    while (sib != null && sibSteps < 2)
                     {
                         Rect sr = Rect.Empty;
                         try { sr = sib.Current.BoundingRectangle; } catch { }
                         string sName = "";
                         try { sName = sib.Current.Name ?? ""; } catch { }
 
-                        // Stop if we hit the next thought header or tool step row
                         if (!string.IsNullOrEmpty(sName) &&
                             (ThoughtHeaderRegex.IsMatch(sName.Trim()) || UiNoiseRegex.IsMatch(sName.Trim())))
                         {
                             break;
                         }
 
-                        if (!sr.IsEmpty && sr.Top >= headerRect.Bottom - 8 && sr.Top <= maxY && sr.Top < winRect.Bottom - 120)
+                        if (!sr.IsEmpty && sr.Top >= titleRect.Bottom - 8 && sr.Top <= maxY && sr.Top < winRect.Bottom - 120)
                         {
-                            CollectTextFromSubtree(sib, winRect, matched, seen);
+                            CollectTextFromSubtree(sib, winRect, preferEnglish, matched, seen);
                             if (matched.Count > 0) return matched;
                         }
 
@@ -465,15 +607,16 @@ namespace ThreadMtOverlay
             {
             }
 
-            // Strategy 2 (Geometry fallback using ONLY pure ControlType.Text nodes, strictly excluding composer zone)
+            // Strategy 2 (Geometry fallback using strictly filtered pure ControlType.Text nodes)
             for (int t = 0; t < fallbackTextBlocks.Count; t++)
             {
+                string para = fallbackTextBlocks[t].Item1;
+                if (!IsLikelyThoughtParagraph(para, preferEnglish)) continue;
                 Rect tr = fallbackTextBlocks[t].Item2;
-                if (tr.Top >= headerRect.Bottom - 4 && tr.Top <= maxY && tr.Top < winRect.Bottom - 120)
+                if (tr.Top >= titleRect.Bottom - 4 && tr.Top <= maxY && tr.Top < winRect.Bottom - 120)
                 {
-                    if (tr.Left >= headerRect.Left - 36 && tr.Left <= headerRect.Left + 160)
+                    if (tr.Left >= titleRect.Left - 36 && tr.Left <= titleRect.Left + 160)
                     {
-                        string para = fallbackTextBlocks[t].Item1;
                         if (!seen.Contains(para))
                         {
                             seen.Add(para);
@@ -542,7 +685,9 @@ namespace ThreadMtOverlay
                 AutomationElementCollection nodes = root.FindAll(TreeScope.Descendants, cond);
                 if (nodes == null || nodes.Count == 0) return results;
 
-                var headers = new List<Tuple<AutomationElement, string, Rect>>();
+                // Track both the compact single-line title rect AND any enclosing tall container
+                // Tuple: (headerEl, containerEl, headerText, titleRect)
+                var headers = new List<Tuple<AutomationElement, AutomationElement, string, Rect>>();
                 var pureTextBlocks = new List<Tuple<string, Rect>>();
 
                 int count = nodes.Count;
@@ -556,7 +701,6 @@ namespace ThreadMtOverlay
                         if (string.IsNullOrWhiteSpace(name)) continue;
                         Rect r = el.Current.BoundingRectangle;
                         if (r.IsEmpty || r.Width < 16 || r.Height < 10) continue;
-                        // Exclude top window chrome and bottom prompt/model-selector composer area
                         if (r.Bottom < winRect.Top + 40 || r.Top > winRect.Bottom - 120) continue;
                         if (r.Right < winRect.Left || r.Left > winRect.Right) continue;
 
@@ -565,29 +709,44 @@ namespace ThreadMtOverlay
 
                         if (trimmed.Length <= 48 && ThoughtHeaderRegex.IsMatch(trimmed))
                         {
+                            // Clamp titleRect height to a single title row (~28px) so a tall enclosing
+                            // container never pushes badge Y into the middle of the thought body!
+                            Rect singleLineRect = (r.Height > 44)
+                                ? new Rect(r.Left, r.Top, r.Width, 28)
+                                : r;
+
                             bool dup = false;
                             for (int h = 0; h < headers.Count; h++)
                             {
-                                Rect hr = headers[h].Item3;
-                                if (Math.Abs(hr.Top - r.Top) < 12 && Math.Abs(hr.Left - r.Left) < 30)
+                                Rect hr = headers[h].Item4;
+                                if (Math.Abs(hr.Top - singleLineRect.Top) < 16 && Math.Abs(hr.Left - singleLineRect.Left) < 36)
                                 {
-                                    // Prefer Button element for reliable DOM sibling traversal
-                                    if (ct == ControlType.Button || r.Width < hr.Width)
+                                    AutomationElement bestHeader = headers[h].Item1;
+                                    AutomationElement bestContainer = headers[h].Item2;
+                                    Rect bestTitleRect = hr;
+
+                                    if (r.Height > 48)
                                     {
-                                        headers[h] = Tuple.Create(el, trimmed, r);
+                                        bestContainer = el;
                                     }
+                                    if (r.Height <= 44 && (bestTitleRect.Height > 44 || ct == ControlType.Button || r.Width < bestTitleRect.Width))
+                                    {
+                                        bestHeader = el;
+                                        bestTitleRect = singleLineRect;
+                                    }
+                                    headers[h] = Tuple.Create(bestHeader, bestContainer, trimmed, bestTitleRect);
                                     dup = true;
                                     break;
                                 }
                             }
                             if (!dup)
                             {
-                                headers.Add(Tuple.Create(el, trimmed, r));
+                                AutomationElement containerEl = (r.Height > 48) ? el : null;
+                                headers.Add(Tuple.Create(el, containerEl, trimmed, singleLineRect));
                             }
                         }
-                        else if (ct == ControlType.Text && IsLikelyThoughtParagraph(trimmed))
+                        else if (ct == ControlType.Text && IsLikelyThoughtParagraph(trimmed, false))
                         {
-                            // Strictly ONLY pure ControlType.Text nodes (never Buttons / File links / Model selector)
                             pureTextBlocks.Add(Tuple.Create(trimmed, r));
                         }
                     }
@@ -596,25 +755,33 @@ namespace ThreadMtOverlay
                     }
                 }
 
-                headers.Sort(delegate(Tuple<AutomationElement, string, Rect> a, Tuple<AutomationElement, string, Rect> b)
+                headers.Sort(delegate(
+                    Tuple<AutomationElement, AutomationElement, string, Rect> a,
+                    Tuple<AutomationElement, AutomationElement, string, Rect> b)
                 {
-                    return a.Item3.Top.CompareTo(b.Item3.Top);
+                    return a.Item4.Top.CompareTo(b.Item4.Top);
                 });
 
                 for (int i = 0; i < headers.Count; i++)
                 {
                     AutomationElement headerEl = headers[i].Item1;
-                    string headerText = headers[i].Item2;
-                    Rect headerRect = headers[i].Item3;
+                    AutomationElement containerEl = headers[i].Item2;
+                    string headerText = headers[i].Item3;
+                    Rect titleRect = headers[i].Item4;
+                    bool preferEnglish = headerText.StartsWith("Thought", StringComparison.OrdinalIgnoreCase)
+                        || headerText.StartsWith("Thinking", StringComparison.OrdinalIgnoreCase);
+
                     double maxY = (i + 1 < headers.Count)
-                        ? Math.Min(headers[i + 1].Item3.Top - 6, headerRect.Bottom + 420)
-                        : Math.Min(winRect.Bottom - 120, headerRect.Bottom + 420);
+                        ? Math.Min(headers[i + 1].Item4.Top - 6, titleRect.Bottom + 420)
+                        : Math.Min(winRect.Bottom - 120, titleRect.Bottom + 420);
 
                     List<Tuple<string, Rect>> matchedParagraphs = ExtractThoughtBodyForHeader(
                         headerEl,
-                        headerRect,
+                        containerEl,
+                        titleRect,
                         winRect,
                         maxY,
+                        preferEnglish,
                         pureTextBlocks
                     );
 
@@ -651,7 +818,7 @@ namespace ThreadMtOverlay
                     }
 
                     string snippet = sb.ToString().Trim();
-                    if (!IsLikelyThoughtParagraph(snippet)) continue;
+                    if (!IsLikelyThoughtParagraph(snippet, preferEnglish)) continue;
 
                     Rect contentRect = new Rect(
                         minLeft,
@@ -662,7 +829,7 @@ namespace ThreadMtOverlay
 
                     var dt = new DetectedThought();
                     dt.HeaderText = headerText;
-                    dt.HeaderRect = headerRect;
+                    dt.HeaderRect = titleRect;
                     dt.ContentRect = contentRect;
                     dt.Snippet = snippet;
                     dt.Signature = headerText + "|" + snippet.Substring(0, Math.Min(64, snippet.Length));
@@ -1061,98 +1228,52 @@ namespace ThreadMtOverlay
 
             if (_displayMode == "bilingual")
             {
-                Width = Math.Min(700, SystemParameters.WorkArea.Width - 40);
+                Width = Math.Min(540, SystemParameters.WorkArea.Width - 40);
                 List<AlignedPair> pairs = BilingualAligner.Align(_payload.OriginalText, _payload.TranslatedText);
-
-                // Subtle column headers
-                var colHead = new Grid { Margin = new Thickness(8, 0, 8, 6) };
-                colHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                colHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                var hLeft = new TextBlock
-                {
-                    Text = "译文",
-                    FontSize = 10.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(Color.FromRgb(122, 131, 148))
-                };
-                var hRight = new TextBlock
-                {
-                    Text = "原文 (Native Thought)",
-                    FontSize = 10.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Margin = new Thickness(14, 0, 0, 0),
-                    Foreground = new SolidColorBrush(Color.FromRgb(122, 131, 148))
-                };
-                Grid.SetColumn(hLeft, 0);
-                Grid.SetColumn(hRight, 1);
-                colHead.Children.Add(hLeft);
-                colHead.Children.Add(hRight);
-                _contentHost.Children.Add(colHead);
 
                 for (int i = 0; i < pairs.Count; i++)
                 {
                     AlignedPair pair = pairs[i];
-                    double ratio = pair.OrigVisualWidth / Math.Max(1.0, pair.TransVisualWidth);
-                    double transLineH = 21.5;
-                    double origLineH = 21.0;
 
-                    if (ratio > 1.18)
+                    var pairBox = new Border();
+                    pairBox.Padding = (i > 0) ? new Thickness(0, 10, 0, 0) : new Thickness(0);
+                    pairBox.Margin = (i < pairs.Count - 1) ? new Thickness(0, 0, 0, 10) : new Thickness(0);
+                    if (i > 0)
                     {
-                        double t = Math.Min(1.0, (ratio - 1.18) / 0.55);
-                        transLineH = 21.5 + t * 5.0;
-                    }
-                    else if (ratio < 0.85)
-                    {
-                        double t = Math.Min(1.0, ((1.0 / ratio) - 1.18) / 0.55);
-                        origLineH = 21.0 + t * 5.0;
+                        pairBox.BorderBrush = new SolidColorBrush(Color.FromRgb(234, 238, 245));
+                        pairBox.BorderThickness = new Thickness(0, 1, 0, 0);
                     }
 
-                    var rowBorder = new Border();
-                    rowBorder.CornerRadius = new CornerRadius(10);
-                    rowBorder.Padding = new Thickness(10, 9, 10, 9);
-                    rowBorder.Margin = new Thickness(0, 0, 0, 6);
-                    rowBorder.Background = (i % 2 == 0)
-                        ? new SolidColorBrush(Color.FromRgb(248, 249, 251))
-                        : Brushes.Transparent;
+                    var pairStack = new StackPanel();
+                    pairStack.Orientation = Orientation.Vertical;
 
-                    var rowGrid = new Grid();
-                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    var transTb = new TextBlock();
+                    transTb.Text = pair.Translated;
+                    transTb.TextWrapping = TextWrapping.Wrap;
+                    transTb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+                    transTb.FontSize = 13.3;
+                    transTb.LineHeight = 22.0;
+                    transTb.Foreground = new SolidColorBrush(Color.FromRgb(22, 24, 29));
+                    pairStack.Children.Add(transTb);
 
-                    var leftTb = new TextBlock();
-                    leftTb.Text = pair.Translated;
-                    leftTb.TextWrapping = TextWrapping.Wrap;
-                    leftTb.TextAlignment = TextAlignment.Justify;
-                    leftTb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
-                    leftTb.FontSize = 13;
-                    leftTb.LineHeight = transLineH;
-                    leftTb.VerticalAlignment = VerticalAlignment.Center;
-                    leftTb.Padding = new Thickness(0, 0, 10, 0);
-                    leftTb.Foreground = new SolidColorBrush(Color.FromRgb(23, 26, 33));
+                    var origWrap = new Border();
+                    origWrap.Margin = new Thickness(0, 4, 0, 0);
+                    origWrap.Padding = new Thickness(9, 0, 0, 0);
+                    origWrap.BorderBrush = new SolidColorBrush(Color.FromRgb(218, 223, 232));
+                    origWrap.BorderThickness = new Thickness(2, 0, 0, 0);
 
-                    var rightWrap = new Border();
-                    rightWrap.BorderBrush = new SolidColorBrush(Color.FromRgb(228, 231, 238));
-                    rightWrap.BorderThickness = new Thickness(1, 0, 0, 0);
-                    rightWrap.Padding = new Thickness(12, 0, 0, 0);
-                    rightWrap.VerticalAlignment = VerticalAlignment.Center;
+                    var origTb = new TextBlock();
+                    origTb.Text = pair.Original;
+                    origTb.TextWrapping = TextWrapping.Wrap;
+                    origTb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
+                    origTb.FontSize = 12.2;
+                    origTb.LineHeight = 19.5;
+                    origTb.Foreground = new SolidColorBrush(Color.FromRgb(115, 122, 136));
+                    origWrap.Child = origTb;
 
-                    var rightTb = new TextBlock();
-                    rightTb.Text = pair.Original;
-                    rightTb.TextWrapping = TextWrapping.Wrap;
-                    rightTb.TextAlignment = TextAlignment.Justify;
-                    rightTb.FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
-                    rightTb.FontSize = 12.5;
-                    rightTb.LineHeight = origLineH;
-                    rightTb.Foreground = new SolidColorBrush(Color.FromRgb(82, 91, 108));
-                    rightWrap.Child = rightTb;
-
-                    Grid.SetColumn(leftTb, 0);
-                    Grid.SetColumn(rightWrap, 1);
-                    rowGrid.Children.Add(leftTb);
-                    rowGrid.Children.Add(rightWrap);
-                    rowBorder.Child = rowGrid;
-                    _contentHost.Children.Add(rowBorder);
+                    pairStack.Children.Add(origWrap);
+                    pairBox.Child = pairStack;
+                    _contentHost.Children.Add(pairBox);
                 }
             }
             else

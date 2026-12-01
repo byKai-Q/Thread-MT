@@ -30,6 +30,11 @@ import {
   resolveBrainDir,
 } from "./transcripts.js";
 import { translateThoughtText } from "./translators.js";
+import {
+  applyGitHubUpdate,
+  checkForUpdates,
+  getCurrentVersion,
+} from "./updater.js";
 
 const APP_URI = "ui://thread-mt/app.html";
 
@@ -81,6 +86,7 @@ function buildStateSnapshot(requestedConversationId?: string) {
     thoughts,
     cacheCount: getCacheCount(),
     overlayStatus: getOverlayRuntimeStatus(config),
+    currentVersion: getCurrentVersion(),
     brainDir: resolveBrainDir(),
     dataDir: getDataDir(),
     serverTime: new Date().toISOString(),
@@ -89,7 +95,7 @@ function buildStateSnapshot(requestedConversationId?: string) {
 
 const server = new McpServer({
   name: "thread-mt",
-  version: "1.0.0",
+  version: "1.3.1",
 });
 
 server.registerResource(
@@ -361,6 +367,58 @@ server.registerTool(
     return {
       content: [{ type: "text", text: "unloaded" }],
       structuredContent: { ok: true, status } as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+// App-only: Check GitHub repository for newer Thread-MT version
+server.registerTool(
+  "tm_check_update",
+  {
+    title: "Check Thread-MT Updates",
+    description: "Compare local Thread-MT version against the latest GitHub release/main version.",
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const result = await checkForUpdates();
+    return {
+      content: [
+        {
+          type: "text",
+          text: result.hasUpdate
+            ? `Update available: v${result.latestVersion} (current v${result.currentVersion})`
+            : `Up to date (v${result.currentVersion})`,
+        },
+      ],
+      structuredContent: result as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+// App-only: Download and install latest Thread-MT bundle from GitHub when user opts in
+server.registerTool(
+  "tm_apply_update",
+  {
+    title: "Download & Apply Update",
+    description: "Download the latest Thread-MT plugin bundle from GitHub and update local files.",
+    inputSchema: {
+      ref: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ ref }) => {
+    const result = await applyGitHubUpdate(ref || "main");
+    return {
+      content: [
+        {
+          type: "text",
+          text: result.ok
+            ? result.message || "Updated"
+            : `Update failed: ${result.error || "unknown error"}`,
+        },
+      ],
+      structuredContent: result as unknown as Record<string, unknown>,
     };
   },
 );

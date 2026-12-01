@@ -1,27 +1,18 @@
-export interface AlignedParagraph {
+export interface AlignedUnit {
   index: number;
+  paragraphIndex: number;
   original: string;
   translated: string;
-  /** Visual length ratio (>1 means original is visually longer; <1 means translation is longer) */
-  origVisualWidth: number;
-  transVisualWidth: number;
-  shorterSide: "translated" | "original" | "balanced";
-  stretchFactor: number;
 }
 
 const CJK_REGEX = /[\u2E80-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/g;
 
-/**
- * Estimate visual horizontal density of a paragraph across scripts.
- * CJK ideographs occupy roughly ~1.9x the width of average Latin characters.
- */
 export function estimateVisualWidth(text: string): number {
   const clean = text.trim();
   if (!clean) return 0;
   const cjkMatches = clean.match(CJK_REGEX);
   const cjkCount = cjkMatches ? cjkMatches.length : 0;
-  const otherCount = clean.length - cjkCount;
-  return cjkCount * 1.9 + otherCount;
+  return cjkCount * 1.9 + (clean.length - cjkCount);
 }
 
 function splitParagraphs(text: string): string[] {
@@ -75,11 +66,69 @@ function groupByProportion(longList: string[], targetCount: number): string[] {
 }
 
 /**
- * Align original and translated texts paragraph-by-paragraph and compute
- * adaptive typography stretch metrics so the shorter language side expands
- * gracefully to match the visual rhythm of the longer side.
+ * Split a single paragraph into natural sentences while avoiding false splits
+ * inside version numbers (v1.3.1), filenames (app.asar), or abbreviations (e.g.).
  */
-export function alignParagraphPairs(original: string, translated: string): AlignedParagraph[] {
+function splitSentences(para: string): string[] {
+  const clean = para.trim();
+  if (!clean) return [];
+
+  const result: string[] = [];
+  let start = 0;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    const next = i + 1 < clean.length ? clean[i + 1] : "";
+    const prev = i > 0 ? clean[i - 1] : "";
+
+    let isEnd = false;
+    // CJK sentence-ending punctuation
+    if (ch === "。" || ch === "！" || ch === "？") {
+      if (next !== "”" && next !== "」" && next !== "）" && next !== ")") {
+        isEnd = true;
+      }
+    } else if ((ch === "”" || ch === "」") && (prev === "。" || prev === "！" || prev === "？")) {
+      isEnd = true;
+    } else if (ch === "." || ch === "!" || ch === "?") {
+      // Latin sentence end: must be followed by whitespace/end, and NOT a decimal/version/file ext
+      const followedBySpaceOrEnd = next === "" || next === " " || next === "\n" || next === "\t";
+      const prevIsDigit = prev >= "0" && prev <= "9";
+      const snippetBefore = clean.slice(Math.max(0, i - 4), i + 1).toLowerCase();
+      const isAbbrev =
+        snippetBefore.endsWith("e.g.") ||
+        snippetBefore.endsWith("i.e.") ||
+        snippetBefore.endsWith("etc.") ||
+        snippetBefore.endsWith("vs.") ||
+        snippetBefore.endsWith("mr.") ||
+        snippetBefore.endsWith("dr.");
+      if (followedBySpaceOrEnd && !(ch === "." && (prevIsDigit || isAbbrev))) {
+        isEnd = true;
+      }
+    }
+
+    if (isEnd) {
+      const seg = clean.slice(start, i + 1).trim();
+      if (seg.length > 0) result.push(seg);
+      start = i + 1;
+    }
+  }
+
+  if (start < clean.length) {
+    const tail = clean.slice(start).trim();
+    if (tail.length > 0) result.push(tail);
+  }
+
+  return result.length > 0 ? result : [clean];
+}
+
+/**
+ * Align original and translated texts into interleaved sentence/paragraph pairs:
+ * - First aligns paragraph-by-paragraph.
+ * - Inside each paragraph, if original and translated have matching sentence counts,
+ *   splits into crisp 1-to-1 sentence pairs (Translated line -> Original line).
+ * - Otherwise keeps that paragraph paired as a whole unit so alignment never drifts.
+ */
+export function alignParagraphPairs(original: string, translated: string): AlignedUnit[] {
   let origParas = splitParagraphs(original);
   let transParas = splitParagraphs(translated);
 
@@ -87,7 +136,6 @@ export function alignParagraphPairs(original: string, translated: string): Align
   if (origParas.length === 0) origParas = [""];
   if (transParas.length === 0) transParas = [""];
 
-  // If counts differ, try single-newline split on the shorter-count side first
   if (origParas.length !== transParas.length) {
     const origSingle = original.replace(/\r\n/g, "\n").split(/\n+/).map((s) => s.trim()).filter(Boolean);
     const transSingle = translated.replace(/\r\n/g, "\n").split(/\n+/).map((s) => s.trim()).filter(Boolean);
@@ -101,72 +149,34 @@ export function alignParagraphPairs(original: string, translated: string): Align
     }
   }
 
+  const units: AlignedUnit[] = [];
+  let idx = 1;
   const count = Math.max(origParas.length, transParas.length);
-  const pairs: AlignedParagraph[] = [];
 
-  for (let i = 0; i < count; i++) {
-    const orig = origParas[i] ?? "";
-    const trans = transParas[i] ?? "";
-    const origW = Math.max(1, estimateVisualWidth(orig));
-    const transW = Math.max(1, estimateVisualWidth(trans));
-    const ratio = origW / transW;
+  for (let p = 0; p < count; p++) {
+    const oPara = origParas[p] ?? "";
+    const tPara = transParas[p] ?? "";
+    const oSents = splitSentences(oPara);
+    const tSents = splitSentences(tPara);
 
-    let shorterSide: "translated" | "original" | "balanced" = "balanced";
-    let stretchFactor = 1;
-
-    if (ratio > 1.18) {
-      shorterSide = "translated";
-      stretchFactor = Math.min(1.65, ratio);
-    } else if (ratio < 0.85) {
-      shorterSide = "original";
-      stretchFactor = Math.min(1.65, 1 / ratio);
+    if (oSents.length > 1 && oSents.length === tSents.length) {
+      for (let s = 0; s < oSents.length; s++) {
+        units.push({
+          index: idx++,
+          paragraphIndex: p + 1,
+          original: oSents[s],
+          translated: tSents[s],
+        });
+      }
+    } else {
+      units.push({
+        index: idx++,
+        paragraphIndex: p + 1,
+        original: oPara,
+        translated: tPara,
+      });
     }
-
-    pairs.push({
-      index: i + 1,
-      original: orig,
-      translated: trans,
-      origVisualWidth: origW,
-      transVisualWidth: transW,
-      shorterSide,
-      stretchFactor,
-    });
   }
 
-  return pairs;
-}
-
-/**
- * Compute gentle, editorial CSS spacing adjustments for the shorter side of a
- * bilingual paragraph row so both languages read with balanced visual density.
- */
-export function computeStretchStyle(
-  side: "translated" | "original",
-  pair: AlignedParagraph,
-): Record<string, string> {
-  if (pair.shorterSide !== side || pair.stretchFactor <= 1.12) {
-    return {};
-  }
-  const t = Math.min(1, (pair.stretchFactor - 1.12) / 0.55); // 0..1
-  const text = side === "translated" ? pair.translated : pair.original;
-  const isCjkHeavy = (text.match(CJK_REGEX)?.length ?? 0) > text.length * 0.25;
-
-  const lineHeight = (1.68 + t * 0.26).toFixed(2);
-  if (isCjkHeavy) {
-    const letterSpacing = (t * 0.055).toFixed(3);
-    return {
-      lineHeight,
-      letterSpacing: `${letterSpacing}em`,
-      textAlign: "justify",
-      textJustify: "inter-ideograph",
-    };
-  }
-  const wordSpacing = (t * 0.14).toFixed(3);
-  const letterSpacing = (t * 0.015).toFixed(3);
-  return {
-    lineHeight,
-    wordSpacing: `${wordSpacing}em`,
-    letterSpacing: `${letterSpacing}em`,
-    textAlign: "justify",
-  };
+  return units;
 }
