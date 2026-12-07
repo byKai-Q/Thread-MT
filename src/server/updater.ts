@@ -7,7 +7,7 @@ import { restartOverlayProcess, stopOverlayProcess } from "./overlay.js";
 const GITHUB_OWNER = "byKai-Q";
 const GITHUB_REPO = "Thread-MT";
 const REPO_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
-const FALLBACK_VERSION = "1.3.1";
+const FALLBACK_VERSION = "1.3.2";
 
 function resolvePluginRootDir(): string {
   const fromAppHtml = process.env.THREAD_MT_APP_HTML?.trim();

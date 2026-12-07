@@ -46,7 +46,22 @@ function cleanUserPrompt(raw?: string): string {
   return cleaned.length > 90 ? `${cleaned.slice(0, 90)}…` : cleaned;
 }
 
-function parseJsonlLines(filePath: string): RawTranscriptStep[] {
+interface CachedParse {
+  mtimeMs: number;
+  size: number;
+  steps: RawTranscriptStep[];
+}
+
+const parsedFileCache = new Map<string, CachedParse>();
+const MAX_PARSED_FILES = 40;
+
+function parseJsonlLines(filePath: string, stat?: fs.Stats): RawTranscriptStep[] {
+  const st = stat ?? fs.statSync(filePath);
+  const hit = parsedFileCache.get(filePath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return hit.steps;
+  }
+
   const raw = fs.readFileSync(filePath, "utf8");
   const lines = raw.split(/\r?\n/);
   const steps: RawTranscriptStep[] = [];
@@ -59,6 +74,16 @@ function parseJsonlLines(filePath: string): RawTranscriptStep[] {
       // Ignore partial line currently being flushed by Antigravity
     }
   }
+
+  if (parsedFileCache.size >= MAX_PARSED_FILES) {
+    const oldestKey = parsedFileCache.keys().next().value;
+    if (oldestKey) parsedFileCache.delete(oldestKey);
+  }
+  parsedFileCache.set(filePath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    steps,
+  });
   return steps;
 }
 
@@ -159,7 +184,7 @@ export function readConversationThoughts(
   }
 
   const stat = fs.statSync(found.path);
-  const steps = parseJsonlLines(found.path);
+  const steps = parseJsonlLines(found.path, stat);
   const thoughts: ThoughtEntry[] = [];
 
   let firstTitle = safeId.slice(0, 8);

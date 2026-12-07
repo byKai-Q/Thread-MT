@@ -21971,7 +21971,14 @@ function cleanUserPrompt(raw) {
   const cleaned = raw.replace(/<USER_REQUEST>/gi, "").replace(/<\/USER_REQUEST>/gi, "").replace(/<ADDITIONAL_METADATA>[\s\S]*$/gi, "").replace(/\s+/g, " ").trim();
   return cleaned.length > 90 ? `${cleaned.slice(0, 90)}\u2026` : cleaned;
 }
-function parseJsonlLines(filePath) {
+var parsedFileCache = /* @__PURE__ */ new Map();
+var MAX_PARSED_FILES = 40;
+function parseJsonlLines(filePath, stat) {
+  const st = stat ?? import_node_fs2.default.statSync(filePath);
+  const hit = parsedFileCache.get(filePath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return hit.steps;
+  }
   const raw = import_node_fs2.default.readFileSync(filePath, "utf8");
   const lines = raw.split(/\r?\n/);
   const steps = [];
@@ -21983,6 +21990,15 @@ function parseJsonlLines(filePath) {
     } catch {
     }
   }
+  if (parsedFileCache.size >= MAX_PARSED_FILES) {
+    const oldestKey = parsedFileCache.keys().next().value;
+    if (oldestKey) parsedFileCache.delete(oldestKey);
+  }
+  parsedFileCache.set(filePath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    steps
+  });
   return steps;
 }
 function listConversations(limit = 30) {
@@ -22063,7 +22079,7 @@ function readConversationThoughts(conversationId, config2) {
     return { conversation: null, thoughts: [] };
   }
   const stat = import_node_fs2.default.statSync(found.path);
-  const steps = parseJsonlLines(found.path);
+  const steps = parseJsonlLines(found.path, stat);
   const thoughts = [];
   let firstTitle = safeId.slice(0, 8);
   let turnIndex = 0;
@@ -22771,7 +22787,7 @@ var import_node_path4 = __toESM(require("node:path"), 1);
 var GITHUB_OWNER = "byKai-Q";
 var GITHUB_REPO = "Thread-MT";
 var REPO_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
-var FALLBACK_VERSION = "1.3.1";
+var FALLBACK_VERSION = "1.3.2";
 function resolvePluginRootDir() {
   const fromAppHtml = process.env.THREAD_MT_APP_HTML?.trim();
   if (fromAppHtml && !fromAppHtml.includes("${")) {
@@ -23008,7 +23024,7 @@ function buildStateSnapshot(requestedConversationId) {
 }
 var server = new McpServer({
   name: "thread-mt",
-  version: "1.3.1"
+  version: "1.3.2"
 });
 server.registerResource(
   "thread-mt-app",

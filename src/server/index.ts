@@ -95,7 +95,7 @@ function buildStateSnapshot(requestedConversationId?: string) {
 
 const server = new McpServer({
   name: "thread-mt",
-  version: "1.3.1",
+  version: "1.3.2",
 });
 
 server.registerResource(

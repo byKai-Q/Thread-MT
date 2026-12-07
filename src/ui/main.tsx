@@ -139,7 +139,7 @@ function BilingualView({
   );
 }
 
-const mcpApp = new App({ name: "Thread-MT", version: "1.3.1" }, {});
+const mcpApp = new App({ name: "Thread-MT", version: "1.3.2" }, {});
 
 function ThreadMtApp() {
   const [connected, setConnected] = useState(false);
@@ -153,7 +153,7 @@ function ThreadMtApp() {
   const [thoughts, setThoughts] = useState<ThoughtEntry[]>([]);
   const [cacheCount, setCacheCount] = useState<number>(0);
   const [overlayStatus, setOverlayStatus] = useState<OverlayRuntimeStatus | null>(null);
-  const [currentVersion, setCurrentVersion] = useState<string>("1.3.1");
+  const [currentVersion, setCurrentVersion] = useState<string>("1.3.2");
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);

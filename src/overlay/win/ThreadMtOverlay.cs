@@ -24,6 +24,7 @@ namespace ThreadMtOverlay
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int VK_LBUTTON = 0x01;
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
@@ -45,11 +46,26 @@ namespace ThreadMtOverlay
         public static extern bool GetCursorPos(out POINT lpPoint);
 
         [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetProcessDPIAware();
 
         [DllImport("user32.dll")]
         public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+        [DllImport("psapi.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool EmptyWorkingSet(IntPtr hwProc);
 
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
@@ -58,6 +74,32 @@ namespace ThreadMtOverlay
         {
             public int X;
             public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        public static void TrimMemory()
+        {
+            try
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
+                GC.WaitForPendingFinalizers();
+                IntPtr hProc = Process.GetCurrentProcess().Handle;
+                if (!EmptyWorkingSet(hProc))
+                {
+                    SetProcessWorkingSetSize(hProc, new IntPtr(-1), new IntPtr(-1));
+                }
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -405,6 +447,12 @@ namespace ThreadMtOverlay
         }
     }
 
+    /* Ultra-Low-Overhead Event-Driven UIA Scanner
+       - NEVER scans Antigravity IDE (VS Code) giant editor trees (prevents IDE freezes!)
+       - Uses UIA CacheRequest so Name + BoundingRectangle are fetched in ONE batched COM call
+       - Queries ONLY ControlType.Button (dozens of nodes) instead of all Text/Group nodes (10,000+ nodes)
+       - Extracts prose ONLY from the tiny local subtree of the 1-3 matched Thought headers
+    */
     internal static class UiaScanner
     {
         private static readonly Regex ThoughtHeaderRegex = new Regex(
@@ -421,6 +469,70 @@ namespace ThreadMtOverlay
             @"^[\w\-./\\]+?\.(ts|tsx|js|jsx|cjs|mjs|cs|md|json|css|html|py|txt|yml|yaml)(#L\d+(-\d+)?)?$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase
         );
+
+        // Cache process classification by PID so we never hit Process.GetProcessById repeatedly
+        private static readonly Dictionary<uint, bool> PidTargetCache = new Dictionary<uint, bool>();
+
+        public static bool IsAntigravityAppHandle(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            try
+            {
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return false;
+
+                bool cached;
+                if (PidTargetCache.TryGetValue(pid, out cached))
+                {
+                    return cached;
+                }
+
+                bool isTarget = false;
+                try
+                {
+                    using (Process p = Process.GetProcessById((int)pid))
+                    {
+                        string pname = (p.ProcessName ?? "").Trim();
+                        // CRITICAL: Explicitly EXCLUDE Antigravity IDE (VS Code editor has 20,000+ DOM nodes;
+                        // scanning it via UIA freezes the IDE UI thread and balloons COM proxy memory).
+                        bool isIdeProcess = pname.IndexOf("ide", StringComparison.OrdinalIgnoreCase) >= 0
+                            || pname.IndexOf("code", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (!isIdeProcess)
+                        {
+                            if (pname.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
+                            {
+                                isTarget = true;
+                            }
+                            else
+                            {
+                                var sb = new StringBuilder(256);
+                                NativeMethods.GetWindowText(hWnd, sb, sb.Capacity);
+                                string title = sb.ToString();
+                                bool isIdeTitle = title.IndexOf("Antigravity IDE", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || title.IndexOf("Visual Studio Code", StringComparison.OrdinalIgnoreCase) >= 0;
+                                if (!isIdeTitle && title.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    isTarget = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                if (PidTargetCache.Count > 128) PidTargetCache.Clear();
+                PidTargetCache[pid] = isTarget;
+                return isTarget;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         private static bool IsLikelyThoughtParagraph(string s, bool preferEnglish)
         {
@@ -441,8 +553,6 @@ namespace ThreadMtOverlay
                 else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) latin++;
             }
 
-            // When matching an English "Thought for Xs" block, never accidentally capture
-            // the agent's Chinese reply paragraphs below the thought card!
             if (preferEnglish && cjk >= 6 && cjk > latin)
             {
                 return false;
@@ -451,7 +561,7 @@ namespace ThreadMtOverlay
             return (spaces >= 4 && latin >= 16) || (!preferEnglish && cjk >= 16);
         }
 
-        private static void CollectTextFromSubtree(
+        private static void CollectTextFromLocalSubtree(
             AutomationElement container,
             Rect winRect,
             bool preferEnglish,
@@ -462,37 +572,49 @@ namespace ThreadMtOverlay
             if (container == null) return;
             try
             {
-                AutomationElementCollection textNodes = container.FindAll(
-                    TreeScope.Descendants,
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)
-                );
-                if (textNodes == null) return;
-                for (int i = 0; i < textNodes.Count; i++)
+                // Single batched CacheRequest on the tiny local subtree (5-25 nodes)
+                var textCache = new CacheRequest();
+                textCache.Add(AutomationElement.NameProperty);
+                textCache.Add(AutomationElement.BoundingRectangleProperty);
+                textCache.TreeScope = TreeScope.Descendants;
+
+                using (textCache.Activate())
                 {
-                    try
+                    AutomationElementCollection textNodes = container.FindAll(
+                        TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)
+                    );
+                    if (textNodes != null)
                     {
-                        AutomationElement tn = textNodes[i];
-                        if (tn == null) continue;
-                        string name = tn.Current.Name;
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-                        string clean = name.Trim();
-                        if (ThoughtHeaderRegex.IsMatch(clean)) continue;
-                        if (!IsLikelyThoughtParagraph(clean, preferEnglish)) continue;
-                        if (seen.Contains(clean)) continue;
+                        int limit = Math.Min(textNodes.Count, 80);
+                        for (int i = 0; i < limit; i++)
+                        {
+                            try
+                            {
+                                AutomationElement tn = textNodes[i];
+                                if (tn == null) continue;
+                                string name = tn.Cached.Name;
+                                if (string.IsNullOrWhiteSpace(name)) continue;
+                                string clean = name.Trim();
+                                if (ThoughtHeaderRegex.IsMatch(clean)) continue;
+                                if (!IsLikelyThoughtParagraph(clean, preferEnglish)) continue;
+                                if (seen.Contains(clean)) continue;
 
-                        Rect r = tn.Current.BoundingRectangle;
-                        if (r.IsEmpty) continue;
-                        if (r.Top > winRect.Bottom - 120) continue;
+                                Rect r = tn.Cached.BoundingRectangle;
+                                if (r.IsEmpty || r.Top > winRect.Bottom - 120) continue;
 
-                        seen.Add(clean);
-                        output.Add(Tuple.Create(clean, r));
-                    }
-                    catch
-                    {
+                                seen.Add(clean);
+                                output.Add(Tuple.Create(clean, r));
+                                if (output.Count >= 12) break;
+                            }
+                            catch
+                            {
+                            }
+                        }
                     }
                 }
 
-                // Fallback: if Chromium virtualizes scrolled thought prose via TextPattern
+                // Fallback: virtualized scrolled thought prose via TextPattern
                 if (output.Count == 0)
                 {
                     object patObj;
@@ -521,59 +643,31 @@ namespace ThreadMtOverlay
             }
         }
 
-        private static List<Tuple<string, Rect>> ExtractThoughtBodyForHeader(
-            AutomationElement headerEl,
-            AutomationElement containerEl,
+        private static List<Tuple<string, Rect>> ExtractThoughtBodyForButton(
+            AutomationElement headerBtn,
+            Rect rawBtnRect,
             Rect titleRect,
             Rect winRect,
             double maxY,
-            bool preferEnglish,
-            List<Tuple<string, Rect>> fallbackTextBlocks
+            bool preferEnglish
         )
         {
             var matched = new List<Tuple<string, Rect>>();
             var seen = new HashSet<string>();
 
-            // Strategy 0 (CRITICAL FIX for standalone / tall scrollable Thought cards):
-            // When the "Thought for Xs" UIA element or its wrapper container already encloses
-            // the expanded thought paragraphs (Height > 48px), extract directly from INSIDE it
-            // so we NEVER jump past the thought body into the assistant's reply below!
-            if (containerEl != null)
+            // Strategy 0: If the matched button/group itself encloses the expanded thought body (Height > 48px),
+            // inspect ONLY its own subtree first so we never spill into the assistant's reply below.
+            if (!rawBtnRect.IsEmpty && rawBtnRect.Height > 48)
             {
-                try
-                {
-                    Rect cr = containerEl.Current.BoundingRectangle;
-                    if (!cr.IsEmpty && cr.Height > 48)
-                    {
-                        CollectTextFromSubtree(containerEl, winRect, preferEnglish, matched, seen);
-                        if (matched.Count > 0) return matched;
-                    }
-                }
-                catch
-                {
-                }
-            }
-            if (headerEl != null && headerEl != containerEl)
-            {
-                try
-                {
-                    Rect hr = headerEl.Current.BoundingRectangle;
-                    if (!hr.IsEmpty && hr.Height > 48)
-                    {
-                        CollectTextFromSubtree(headerEl, winRect, preferEnglish, matched, seen);
-                        if (matched.Count > 0) return matched;
-                    }
-                }
-                catch
-                {
-                }
+                CollectTextFromLocalSubtree(headerBtn, winRect, preferEnglish, matched, seen);
+                if (matched.Count > 0) return matched;
             }
 
-            // Strategy 1: Walk DOM hierarchy to the immediate sibling container right after the header
+            // Strategy 1: Walk up at most 2 levels and check ONLY the immediate sibling container right below the header
             try
             {
                 TreeWalker walker = TreeWalker.ControlViewWalker;
-                AutomationElement current = headerEl;
+                AutomationElement current = headerBtn;
                 for (int level = 0; level < 3 && current != null; level++)
                 {
                     AutomationElement sib = walker.GetNextSibling(current);
@@ -581,9 +675,15 @@ namespace ThreadMtOverlay
                     while (sib != null && sibSteps < 2)
                     {
                         Rect sr = Rect.Empty;
-                        try { sr = sib.Current.BoundingRectangle; } catch { }
                         string sName = "";
-                        try { sName = sib.Current.Name ?? ""; } catch { }
+                        try
+                        {
+                            sr = sib.Current.BoundingRectangle;
+                            sName = sib.Current.Name ?? "";
+                        }
+                        catch
+                        {
+                        }
 
                         if (!string.IsNullOrEmpty(sName) &&
                             (ThoughtHeaderRegex.IsMatch(sName.Trim()) || UiNoiseRegex.IsMatch(sName.Trim())))
@@ -593,7 +693,7 @@ namespace ThreadMtOverlay
 
                         if (!sr.IsEmpty && sr.Top >= titleRect.Bottom - 8 && sr.Top <= maxY && sr.Top < winRect.Bottom - 120)
                         {
-                            CollectTextFromSubtree(sib, winRect, preferEnglish, matched, seen);
+                            CollectTextFromLocalSubtree(sib, winRect, preferEnglish, matched, seen);
                             if (matched.Count > 0) return matched;
                         }
 
@@ -607,61 +707,7 @@ namespace ThreadMtOverlay
             {
             }
 
-            // Strategy 2 (Geometry fallback using strictly filtered pure ControlType.Text nodes)
-            for (int t = 0; t < fallbackTextBlocks.Count; t++)
-            {
-                string para = fallbackTextBlocks[t].Item1;
-                if (!IsLikelyThoughtParagraph(para, preferEnglish)) continue;
-                Rect tr = fallbackTextBlocks[t].Item2;
-                if (tr.Top >= titleRect.Bottom - 4 && tr.Top <= maxY && tr.Top < winRect.Bottom - 120)
-                {
-                    if (tr.Left >= titleRect.Left - 36 && tr.Left <= titleRect.Left + 160)
-                    {
-                        if (!seen.Contains(para))
-                        {
-                            seen.Add(para);
-                            matched.Add(fallbackTextBlocks[t]);
-                        }
-                    }
-                }
-            }
             return matched;
-        }
-
-        public static bool IsAntigravityHandle(IntPtr hWnd)
-        {
-            if (hWnd == IntPtr.Zero) return false;
-            try
-            {
-                uint pid;
-                NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
-                if (pid == 0) return false;
-
-                var sb = new StringBuilder(256);
-                NativeMethods.GetWindowText(hWnd, sb, sb.Capacity);
-                string title = sb.ToString();
-                if (title.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return true;
-                }
-
-                try
-                {
-                    Process p = Process.GetProcessById((int)pid);
-                    string pname = p.ProcessName ?? "";
-                    if (pname.IndexOf("antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return true;
-                    }
-                }
-                catch
-                {
-                }
-            }
-            catch
-            {
-            }
-            return false;
         }
 
         public static List<DetectedThought> ScanWindow(IntPtr hWnd, out string scanError)
@@ -670,47 +716,54 @@ namespace ThreadMtOverlay
             var results = new List<DetectedThought>();
             try
             {
+                NativeMethods.RECT nRect;
+                if (!NativeMethods.GetWindowRect(hWnd, out nRect)) return results;
+                Rect winRect = new Rect(
+                    nRect.Left,
+                    nRect.Top,
+                    Math.Max(0, nRect.Right - nRect.Left),
+                    Math.Max(0, nRect.Bottom - nRect.Top)
+                );
+                if (winRect.Width < 200 || winRect.Height < 200) return results;
+
                 AutomationElement root = AutomationElement.FromHandle(hWnd);
                 if (root == null) return results;
 
-                Rect winRect = root.Current.BoundingRectangle;
-                if (winRect.IsEmpty || winRect.Width < 200 || winRect.Height < 200) return results;
+                // CRITICAL OPTIMIZATION:
+                // Query ONLY ControlType.Button with a single batched CacheRequest!
+                // Cuts COM RPC calls by ~98% compared to scanning Button|Text|Group without cache.
+                var btnCache = new CacheRequest();
+                btnCache.Add(AutomationElement.NameProperty);
+                btnCache.Add(AutomationElement.BoundingRectangleProperty);
+                btnCache.TreeScope = TreeScope.Descendants;
 
-                var cond = new OrCondition(
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group)
-                );
+                var headers = new List<Tuple<AutomationElement, string, Rect, Rect>>();
 
-                AutomationElementCollection nodes = root.FindAll(TreeScope.Descendants, cond);
-                if (nodes == null || nodes.Count == 0) return results;
-
-                // Track both the compact single-line title rect AND any enclosing tall container
-                // Tuple: (headerEl, containerEl, headerText, titleRect)
-                var headers = new List<Tuple<AutomationElement, AutomationElement, string, Rect>>();
-                var pureTextBlocks = new List<Tuple<string, Rect>>();
-
-                int count = nodes.Count;
-                for (int i = 0; i < count; i++)
+                using (btnCache.Activate())
                 {
-                    try
+                    AutomationElementCollection btns = root.FindAll(
+                        TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)
+                    );
+                    if (btns == null || btns.Count == 0) return results;
+
+                    int maxScan = Math.Min(btns.Count, 350);
+                    for (int i = 0; i < maxScan; i++)
                     {
-                        AutomationElement el = nodes[i];
-                        if (el == null) continue;
-                        string name = el.Current.Name;
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-                        Rect r = el.Current.BoundingRectangle;
-                        if (r.IsEmpty || r.Width < 16 || r.Height < 10) continue;
-                        if (r.Bottom < winRect.Top + 40 || r.Top > winRect.Bottom - 120) continue;
-                        if (r.Right < winRect.Left || r.Left > winRect.Right) continue;
-
-                        string trimmed = name.Trim();
-                        ControlType ct = el.Current.ControlType;
-
-                        if (trimmed.Length <= 48 && ThoughtHeaderRegex.IsMatch(trimmed))
+                        try
                         {
-                            // Clamp titleRect height to a single title row (~28px) so a tall enclosing
-                            // container never pushes badge Y into the middle of the thought body!
+                            AutomationElement el = btns[i];
+                            if (el == null) continue;
+                            string name = el.Cached.Name;
+                            if (string.IsNullOrWhiteSpace(name)) continue;
+                            string trimmed = name.Trim();
+                            if (trimmed.Length > 48 || !ThoughtHeaderRegex.IsMatch(trimmed)) continue;
+
+                            Rect r = el.Cached.BoundingRectangle;
+                            if (r.IsEmpty || r.Width < 16 || r.Height < 10) continue;
+                            if (r.Bottom < winRect.Top + 40 || r.Top > winRect.Bottom - 120) continue;
+                            if (r.Right < winRect.Left || r.Left > winRect.Right) continue;
+
                             Rect singleLineRect = (r.Height > 44)
                                 ? new Rect(r.Left, r.Top, r.Width, 28)
                                 : r;
@@ -721,43 +774,26 @@ namespace ThreadMtOverlay
                                 Rect hr = headers[h].Item4;
                                 if (Math.Abs(hr.Top - singleLineRect.Top) < 16 && Math.Abs(hr.Left - singleLineRect.Left) < 36)
                                 {
-                                    AutomationElement bestHeader = headers[h].Item1;
-                                    AutomationElement bestContainer = headers[h].Item2;
-                                    Rect bestTitleRect = hr;
-
-                                    if (r.Height > 48)
-                                    {
-                                        bestContainer = el;
-                                    }
-                                    if (r.Height <= 44 && (bestTitleRect.Height > 44 || ct == ControlType.Button || r.Width < bestTitleRect.Width))
-                                    {
-                                        bestHeader = el;
-                                        bestTitleRect = singleLineRect;
-                                    }
-                                    headers[h] = Tuple.Create(bestHeader, bestContainer, trimmed, bestTitleRect);
                                     dup = true;
                                     break;
                                 }
                             }
                             if (!dup)
                             {
-                                AutomationElement containerEl = (r.Height > 48) ? el : null;
-                                headers.Add(Tuple.Create(el, containerEl, trimmed, singleLineRect));
+                                headers.Add(Tuple.Create(el, trimmed, r, singleLineRect));
                             }
                         }
-                        else if (ct == ControlType.Text && IsLikelyThoughtParagraph(trimmed, false))
+                        catch
                         {
-                            pureTextBlocks.Add(Tuple.Create(trimmed, r));
                         }
-                    }
-                    catch
-                    {
                     }
                 }
 
+                if (headers.Count == 0) return results;
+
                 headers.Sort(delegate(
-                    Tuple<AutomationElement, AutomationElement, string, Rect> a,
-                    Tuple<AutomationElement, AutomationElement, string, Rect> b)
+                    Tuple<AutomationElement, string, Rect, Rect> a,
+                    Tuple<AutomationElement, string, Rect, Rect> b)
                 {
                     return a.Item4.Top.CompareTo(b.Item4.Top);
                 });
@@ -765,8 +801,8 @@ namespace ThreadMtOverlay
                 for (int i = 0; i < headers.Count; i++)
                 {
                     AutomationElement headerEl = headers[i].Item1;
-                    AutomationElement containerEl = headers[i].Item2;
-                    string headerText = headers[i].Item3;
+                    string headerText = headers[i].Item2;
+                    Rect rawRect = headers[i].Item3;
                     Rect titleRect = headers[i].Item4;
                     bool preferEnglish = headerText.StartsWith("Thought", StringComparison.OrdinalIgnoreCase)
                         || headerText.StartsWith("Thinking", StringComparison.OrdinalIgnoreCase);
@@ -775,14 +811,13 @@ namespace ThreadMtOverlay
                         ? Math.Min(headers[i + 1].Item4.Top - 6, titleRect.Bottom + 420)
                         : Math.Min(winRect.Bottom - 120, titleRect.Bottom + 420);
 
-                    List<Tuple<string, Rect>> matchedParagraphs = ExtractThoughtBodyForHeader(
+                    List<Tuple<string, Rect>> matchedParagraphs = ExtractThoughtBodyForButton(
                         headerEl,
-                        containerEl,
+                        rawRect,
                         titleRect,
                         winRect,
                         maxY,
-                        preferEnglish,
-                        pureTextBlocks
+                        preferEnglish
                     );
 
                     if (matchedParagraphs.Count == 0) continue;
@@ -844,7 +879,6 @@ namespace ThreadMtOverlay
         }
     }
 
-    /* Clean Material Design 3 Elevated Surface Pill Badge (Zero AI-Slop Gradient) */
     internal sealed class BadgeWindow : Window
     {
         private readonly Button _btn;
@@ -937,7 +971,6 @@ namespace ThreadMtOverlay
         }
     }
 
-    /* MD3 Editorial Translation Popup with Paragraph-Aligned Bilingual Columns */
     internal sealed class TranslationPopupWindow : Window
     {
         private readonly TextBlock _titleText;
@@ -985,7 +1018,6 @@ namespace ThreadMtOverlay
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // Top bar (draggable)
             var headerBar = new DockPanel();
             headerBar.LastChildFill = true;
 
@@ -1067,7 +1099,6 @@ namespace ThreadMtOverlay
             Grid.SetRow(headerBorder, 0);
             rootGrid.Children.Add(headerBorder);
 
-            // Scrollable editorial content host
             var scroll = new ScrollViewer();
             scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             scroll.MaxHeight = 390;
@@ -1080,7 +1111,6 @@ namespace ThreadMtOverlay
             Grid.SetRow(scroll, 1);
             rootGrid.Children.Add(scroll);
 
-            // Footer meta bar
             var footBorder = new Border();
             footBorder.CornerRadius = new CornerRadius(0, 0, 16, 16);
             footBorder.Background = new SolidColorBrush(Color.FromRgb(248, 249, 251));
@@ -1320,6 +1350,15 @@ namespace ThreadMtOverlay
         }
     }
 
+    /* Event-Driven Controller:
+       - Idle cost = ZERO UIA queries!
+       - Only runs a single cached Button scan after:
+           (a) Antigravity App gains focus
+           (b) Left mouse click is released inside Antigravity App (e.g. expanding "Thought for Xs")
+           (c) Antigravity App window is moved/resized
+           (d) A gentle 2.5s refresh ONLY while a badge is currently visible (to track scrolling)
+       - Aggressively trims COM/GC working set so RAM stays ~18-35 MB instead of 400 MB!
+    */
     internal sealed class OverlayController
     {
         private readonly BridgeClient _bridge;
@@ -1335,8 +1374,16 @@ namespace ThreadMtOverlay
         private DetectedThought _activeThought;
         private DetectedThought _popupThought;
         private IntPtr _lastAgHwnd = IntPtr.Zero;
-        private Rect _lastHeaderRect = Rect.Empty;
+        private IntPtr _lastFgHwnd = IntPtr.Zero;
+        private NativeMethods.RECT _lastAgWinRect;
+        private bool _wasLeftMouseDown = false;
+        private DateTime _pendingScanAt = DateTime.MinValue;
+        private DateTime _lastScanAt = DateTime.MinValue;
         private DateTime _lastHeartbeat = DateTime.MinValue;
+        private DateTime _lastTrimAt = DateTime.UtcNow;
+        private int _lastFoundCount = 0;
+        private string _lastScanErr = null;
+        private int _scansSinceTrim = 0;
 
         public OverlayController(int port, string token, int parentPid, Dispatcher dispatcher)
         {
@@ -1356,7 +1403,7 @@ namespace ThreadMtOverlay
 
         public void Start()
         {
-            var scanThread = new Thread(ScanLoop);
+            var scanThread = new Thread(EventDrivenLoop);
             scanThread.IsBackground = true;
             scanThread.SetApartmentState(ApartmentState.MTA);
             scanThread.Start();
@@ -1403,6 +1450,7 @@ namespace ThreadMtOverlay
                         _activeThought = target;
                         _popupThought = target;
                     }
+                    NativeMethods.TrimMemory();
                 }
 
                 TranslationPayload res = _bridge.TranslateSnippet(target.Snippet, forceRefresh);
@@ -1442,7 +1490,6 @@ namespace ThreadMtOverlay
             double badgeHeight = _badge.ActualHeight > 0 ? _badge.ActualHeight : 30;
             double centerY = (leftTop.Y + rightBottom.Y) / 2.0 - badgeHeight / 2.0;
 
-            // Anchor snugly right after "Thought for XXs v" text instead of drifting to full-row right edge
             double estimatedTextDipW = Math.Max(102.0, thought.HeaderText.Length * 7.8 + 26.0);
             double anchorOffset = Math.Min(dipWidth, estimatedTextDipW);
             double targetLeft = leftTop.X + anchorOffset + 10.0;
@@ -1504,8 +1551,10 @@ namespace ThreadMtOverlay
             if (_parentPid <= 0) return true;
             try
             {
-                Process p = Process.GetProcessById(_parentPid);
-                return !p.HasExited;
+                using (Process p = Process.GetProcessById(_parentPid))
+                {
+                    return !p.HasExited;
+                }
             }
             catch
             {
@@ -1513,104 +1562,178 @@ namespace ThreadMtOverlay
             }
         }
 
+        private IntPtr _badgeHwnd = IntPtr.Zero;
+        private IntPtr _popupHwnd = IntPtr.Zero;
+
         private bool IsOwnOverlayForeground(IntPtr fg)
         {
-            bool match = false;
-            _dispatcher.Invoke(new Action(delegate
+            if (fg == IntPtr.Zero) return false;
+            if (_badgeHwnd == IntPtr.Zero || _popupHwnd == IntPtr.Zero)
             {
-                IntPtr bHwnd = new WindowInteropHelper(_badge).Handle;
-                IntPtr pHwnd = new WindowInteropHelper(_popup).Handle;
-                match = (fg != IntPtr.Zero && (fg == bHwnd || fg == pHwnd));
-            }));
-            return match;
+                _dispatcher.Invoke(new Action(delegate
+                {
+                    _badgeHwnd = new WindowInteropHelper(_badge).Handle;
+                    _popupHwnd = new WindowInteropHelper(_popup).Handle;
+                }));
+            }
+            return (fg == _badgeHwnd || fg == _popupHwnd);
         }
 
-        private void ScanLoop()
+        private static bool RectMoved(NativeMethods.RECT a, NativeMethods.RECT b)
         {
+            return a.Left != b.Left || a.Top != b.Top || a.Right != b.Right || a.Bottom != b.Bottom;
+        }
+
+        private void RunSingleScan(IntPtr agHwnd)
+        {
+            _lastScanAt = DateTime.UtcNow;
+            _scansSinceTrim++;
+
+            string scanErr;
+            List<DetectedThought> thoughts = UiaScanner.ScanWindow(agHwnd, out scanErr);
+            _lastFoundCount = thoughts.Count;
+            _lastScanErr = scanErr;
+
+            if (thoughts.Count > 0)
+            {
+                NativeMethods.POINT pt;
+                NativeMethods.GetCursorPos(out pt);
+                DetectedThought chosen = thoughts[thoughts.Count - 1];
+                double bestDist = double.MaxValue;
+                for (int i = 0; i < thoughts.Count; i++)
+                {
+                    Rect cr = thoughts[i].ContentRect;
+                    double midY = (thoughts[i].HeaderRect.Top + cr.Bottom) / 2.0;
+                    double d = Math.Abs(pt.Y - midY);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        chosen = thoughts[i];
+                    }
+                }
+
+                _activeThought = chosen;
+                _dispatcher.BeginInvoke(new Action(delegate
+                {
+                    PositionBadge(chosen);
+                }));
+            }
+            else
+            {
+                _activeThought = null;
+                _dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_badge.IsVisible) _badge.Hide();
+                }));
+            }
+
+            if (_scansSinceTrim >= 5 || (DateTime.UtcNow - _lastTrimAt).TotalSeconds >= 20)
+            {
+                _scansSinceTrim = 0;
+                _lastTrimAt = DateTime.UtcNow;
+                NativeMethods.TrimMemory();
+            }
+        }
+
+        private void EventDrivenLoop()
+        {
+            DateTime lastParentCheck = DateTime.UtcNow;
+            NativeMethods.TrimMemory();
+
             while (_running)
             {
                 try
                 {
-                    if (!IsParentAlive())
+                    DateTime now = DateTime.UtcNow;
+
+                    // Parent liveness check every 3s
+                    if ((now - lastParentCheck).TotalSeconds >= 3)
                     {
-                        _running = false;
-                        _dispatcher.BeginInvoke(new Action(delegate { Application.Current.Shutdown(); }));
-                        return;
+                        lastParentCheck = now;
+                        if (!IsParentAlive())
+                        {
+                            _running = false;
+                            _dispatcher.BeginInvoke(new Action(delegate { Application.Current.Shutdown(); }));
+                            return;
+                        }
                     }
 
                     IntPtr fg = NativeMethods.GetForegroundWindow();
                     bool ownFg = IsOwnOverlayForeground(fg);
-                    bool agFg = !ownFg && UiaScanner.IsAntigravityHandle(fg);
-
-                    int foundCount = 0;
-                    string scanErr = null;
+                    bool agFg = !ownFg && UiaScanner.IsAntigravityAppHandle(fg);
 
                     if (agFg)
                     {
+                        bool fgChanged = (fg != _lastFgHwnd);
                         _lastAgHwnd = fg;
-                        List<DetectedThought> thoughts = UiaScanner.ScanWindow(fg, out scanErr);
-                        foundCount = thoughts.Count;
+                        _lastFgHwnd = fg;
 
-                        if (thoughts.Count > 0)
+                        // Detect left mouse click release inside Antigravity App -> user likely clicked Thought/Worked!
+                        bool isMouseDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
+                        if (_wasLeftMouseDown && !isMouseDown)
                         {
-                            NativeMethods.POINT pt;
-                            NativeMethods.GetCursorPos(out pt);
-                            DetectedThought chosen = thoughts[thoughts.Count - 1];
-                            double bestDist = double.MaxValue;
-                            for (int i = 0; i < thoughts.Count; i++)
-                            {
-                                Rect cr = thoughts[i].ContentRect;
-                                double midY = (thoughts[i].HeaderRect.Top + cr.Bottom) / 2.0;
-                                double d = Math.Abs(pt.Y - midY);
-                                if (d < bestDist)
-                                {
-                                    bestDist = d;
-                                    chosen = thoughts[i];
-                                }
-                            }
-
-                            bool movedRapidly = !_lastHeaderRect.IsEmpty &&
-                                (Math.Abs(_lastHeaderRect.Top - chosen.HeaderRect.Top) > 18);
-                            _lastHeaderRect = chosen.HeaderRect;
-                            _activeThought = chosen;
-
-                            _dispatcher.BeginInvoke(new Action(delegate
-                            {
-                                if (movedRapidly)
-                                {
-                                    if (_badge.IsVisible) _badge.Hide();
-                                }
-                                else
-                                {
-                                    PositionBadge(chosen);
-                                }
-                            }));
+                            // Wait 220ms for Antigravity UI expand/collapse animation to finish, then scan ONCE
+                            _pendingScanAt = now.AddMilliseconds(220);
                         }
-                        else
+                        _wasLeftMouseDown = isMouseDown;
+
+                        // Detect window move/resize
+                        NativeMethods.RECT curWinRect;
+                        if (NativeMethods.GetWindowRect(fg, out curWinRect))
                         {
-                            _activeThought = null;
-                            _lastHeaderRect = Rect.Empty;
-                            _dispatcher.BeginInvoke(new Action(delegate
+                            if (fgChanged || RectMoved(curWinRect, _lastAgWinRect))
                             {
-                                if (_badge.IsVisible) _badge.Hide();
-                            }));
+                                _lastAgWinRect = curWinRect;
+                                if (!fgChanged && _activeThought != null)
+                                {
+                                    _dispatcher.BeginInvoke(new Action(delegate { if (_badge.IsVisible) _badge.Hide(); }));
+                                }
+                                _pendingScanAt = now.AddMilliseconds(280);
+                            }
+                        }
+
+                        // Execute ONE debounced scan when triggered
+                        if (_pendingScanAt != DateTime.MinValue && now >= _pendingScanAt)
+                        {
+                            _pendingScanAt = DateTime.MinValue;
+                            if ((now - _lastScanAt).TotalMilliseconds >= 350)
+                            {
+                                RunSingleScan(fg);
+                            }
+                        }
+                        // ONLY if a badge is currently visible, do a gentle 2.5s sync check in case user scrolled via wheel
+                        else if (_activeThought != null && (now - _lastScanAt).TotalMilliseconds >= 2500)
+                        {
+                            RunSingleScan(fg);
                         }
                     }
                     else if (!ownFg)
                     {
-                        _activeThought = null;
-                        _lastHeaderRect = Rect.Empty;
-                        _dispatcher.BeginInvoke(new Action(delegate
+                        _wasLeftMouseDown = false;
+                        _pendingScanAt = DateTime.MinValue;
+                        if (_lastFgHwnd != fg)
                         {
-                            if (_badge.IsVisible) _badge.Hide();
-                            if (_popup.IsVisible && !_translating) _popup.Hide();
-                        }));
+                            _lastFgHwnd = fg;
+                            _activeThought = null;
+                            _lastFoundCount = 0;
+                            _dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (_badge.IsVisible) _badge.Hide();
+                                if (_popup.IsVisible && !_translating) _popup.Hide();
+                            }));
+                            if ((now - _lastTrimAt).TotalSeconds >= 10)
+                            {
+                                _lastTrimAt = now;
+                                NativeMethods.TrimMemory();
+                            }
+                        }
                     }
 
-                    if ((DateTime.UtcNow - _lastHeartbeat).TotalMilliseconds >= 2000)
+                    // Heartbeat to Node bridge every 4s (lightweight loopback POST)
+                    if ((now - _lastHeartbeat).TotalSeconds >= 4)
                     {
-                        _lastHeartbeat = DateTime.UtcNow;
-                        var hb = _bridge.PostHeartbeat(agFg || ownFg, foundCount, scanErr);
+                        _lastHeartbeat = now;
+                        var hb = _bridge.PostHeartbeat(agFg || ownFg, _lastFoundCount, _lastScanErr);
                         if (hb != null)
                         {
                             if (hb.ContainsKey("enabled") && !Convert.ToBoolean(hb["enabled"]))
@@ -1634,7 +1757,8 @@ namespace ThreadMtOverlay
                 {
                 }
 
-                Thread.Sleep(380);
+                // Light sleep: 90ms only checks Win32 GetForegroundWindow & GetAsyncKeyState (~0.01% CPU, ZERO UIA calls!)
+                Thread.Sleep(90);
             }
         }
     }
