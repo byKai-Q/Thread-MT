@@ -572,11 +572,11 @@ namespace ThreadMtOverlay
             if (container == null) return;
             try
             {
-                // Single batched CacheRequest on the tiny local subtree (5-25 nodes)
                 var textCache = new CacheRequest();
                 textCache.Add(AutomationElement.NameProperty);
                 textCache.Add(AutomationElement.BoundingRectangleProperty);
-                textCache.TreeScope = TreeScope.Descendants;
+                textCache.TreeScope = TreeScope.Element;
+                textCache.AutomationElementMode = AutomationElementMode.Full;
 
                 using (textCache.Activate())
                 {
@@ -586,7 +586,7 @@ namespace ThreadMtOverlay
                     );
                     if (textNodes != null)
                     {
-                        int limit = Math.Min(textNodes.Count, 80);
+                        int limit = Math.Min(textNodes.Count, 120);
                         for (int i = 0; i < limit; i++)
                         {
                             try
@@ -605,7 +605,7 @@ namespace ThreadMtOverlay
 
                                 seen.Add(clean);
                                 output.Add(Tuple.Create(clean, r));
-                                if (output.Count >= 12) break;
+                                if (output.Count >= 16) break;
                             }
                             catch
                             {
@@ -614,7 +614,6 @@ namespace ThreadMtOverlay
                     }
                 }
 
-                // Fallback: virtualized scrolled thought prose via TextPattern
                 if (output.Count == 0)
                 {
                     object patObj;
@@ -643,31 +642,56 @@ namespace ThreadMtOverlay
             }
         }
 
-        private static List<Tuple<string, Rect>> ExtractThoughtBodyForButton(
-            AutomationElement headerBtn,
-            Rect rawBtnRect,
+        private static List<Tuple<string, Rect>> ExtractThoughtBodyForHeader(
+            AutomationElement headerEl,
+            AutomationElement containerEl,
             Rect titleRect,
             Rect winRect,
             double maxY,
-            bool preferEnglish
+            bool preferEnglish,
+            List<Tuple<string, Rect>> fallbackTextBlocks
         )
         {
             var matched = new List<Tuple<string, Rect>>();
             var seen = new HashSet<string>();
 
-            // Strategy 0: If the matched button/group itself encloses the expanded thought body (Height > 48px),
-            // inspect ONLY its own subtree first so we never spill into the assistant's reply below.
-            if (!rawBtnRect.IsEmpty && rawBtnRect.Height > 48)
+            // Strategy 0: Enclosing container / tall header already wraps the thought paragraphs
+            if (containerEl != null)
             {
-                CollectTextFromLocalSubtree(headerBtn, winRect, preferEnglish, matched, seen);
-                if (matched.Count > 0) return matched;
+                try
+                {
+                    Rect cr = containerEl.Current.BoundingRectangle;
+                    if (!cr.IsEmpty && cr.Height > 48)
+                    {
+                        CollectTextFromLocalSubtree(containerEl, winRect, preferEnglish, matched, seen);
+                        if (matched.Count > 0) return matched;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            if (headerEl != null && headerEl != containerEl)
+            {
+                try
+                {
+                    Rect hr = headerEl.Current.BoundingRectangle;
+                    if (!hr.IsEmpty && hr.Height > 48)
+                    {
+                        CollectTextFromLocalSubtree(headerEl, winRect, preferEnglish, matched, seen);
+                        if (matched.Count > 0) return matched;
+                    }
+                }
+                catch
+                {
+                }
             }
 
-            // Strategy 1: Walk up at most 2 levels and check ONLY the immediate sibling container right below the header
+            // Strategy 1: Immediate sibling container right below the header
             try
             {
                 TreeWalker walker = TreeWalker.ControlViewWalker;
-                AutomationElement current = headerBtn;
+                AutomationElement current = headerEl;
                 for (int level = 0; level < 3 && current != null; level++)
                 {
                     AutomationElement sib = walker.GetNextSibling(current);
@@ -707,6 +731,25 @@ namespace ThreadMtOverlay
             {
             }
 
+            // Strategy 2: Geometry fallback using cached pure ControlType.Text nodes
+            for (int t = 0; t < fallbackTextBlocks.Count; t++)
+            {
+                string para = fallbackTextBlocks[t].Item1;
+                if (!IsLikelyThoughtParagraph(para, preferEnglish)) continue;
+                Rect tr = fallbackTextBlocks[t].Item2;
+                if (tr.Top >= titleRect.Bottom - 4 && tr.Top <= maxY && tr.Top < winRect.Bottom - 120)
+                {
+                    if (tr.Left >= titleRect.Left - 36 && tr.Left <= titleRect.Left + 160)
+                    {
+                        if (!seen.Contains(para))
+                        {
+                            seen.Add(para);
+                            matched.Add(fallbackTextBlocks[t]);
+                        }
+                    }
+                }
+            }
+
             return matched;
         }
 
@@ -729,58 +772,87 @@ namespace ThreadMtOverlay
                 AutomationElement root = AutomationElement.FromHandle(hWnd);
                 if (root == null) return results;
 
-                // CRITICAL OPTIMIZATION:
-                // Query ONLY ControlType.Button with a single batched CacheRequest!
-                // Cuts COM RPC calls by ~98% compared to scanning Button|Text|Group without cache.
-                var btnCache = new CacheRequest();
-                btnCache.Add(AutomationElement.NameProperty);
-                btnCache.Add(AutomationElement.BoundingRectangleProperty);
-                btnCache.TreeScope = TreeScope.Descendants;
+                // Proper CacheRequest: TreeScope.Element caches ONLY each matched element's own properties
+                // (one batched IPC roundtrip for Name + BoundingRectangle + ControlType, never crashing Chromium UIA).
+                var nodeCache = new CacheRequest();
+                nodeCache.Add(AutomationElement.NameProperty);
+                nodeCache.Add(AutomationElement.BoundingRectangleProperty);
+                nodeCache.Add(AutomationElement.ControlTypeProperty);
+                nodeCache.TreeScope = TreeScope.Element;
+                nodeCache.AutomationElementMode = AutomationElementMode.Full;
 
-                var headers = new List<Tuple<AutomationElement, string, Rect, Rect>>();
+                var cond = new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group)
+                );
 
-                using (btnCache.Activate())
+                // Tuple: (headerEl, containerEl, headerText, titleRect)
+                var headers = new List<Tuple<AutomationElement, AutomationElement, string, Rect>>();
+                var pureTextBlocks = new List<Tuple<string, Rect>>();
+
+                using (nodeCache.Activate())
                 {
-                    AutomationElementCollection btns = root.FindAll(
-                        TreeScope.Descendants,
-                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)
-                    );
-                    if (btns == null || btns.Count == 0) return results;
+                    AutomationElementCollection nodes = root.FindAll(TreeScope.Descendants, cond);
+                    if (nodes == null || nodes.Count == 0) return results;
 
-                    int maxScan = Math.Min(btns.Count, 350);
-                    for (int i = 0; i < maxScan; i++)
+                    int count = nodes.Count;
+                    for (int i = 0; i < count; i++)
                     {
                         try
                         {
-                            AutomationElement el = btns[i];
+                            AutomationElement el = nodes[i];
                             if (el == null) continue;
                             string name = el.Cached.Name;
                             if (string.IsNullOrWhiteSpace(name)) continue;
-                            string trimmed = name.Trim();
-                            if (trimmed.Length > 48 || !ThoughtHeaderRegex.IsMatch(trimmed)) continue;
 
                             Rect r = el.Cached.BoundingRectangle;
                             if (r.IsEmpty || r.Width < 16 || r.Height < 10) continue;
                             if (r.Bottom < winRect.Top + 40 || r.Top > winRect.Bottom - 120) continue;
                             if (r.Right < winRect.Left || r.Left > winRect.Right) continue;
 
-                            Rect singleLineRect = (r.Height > 44)
-                                ? new Rect(r.Left, r.Top, r.Width, 28)
-                                : r;
+                            string trimmed = name.Trim();
+                            ControlType ct = el.Cached.ControlType;
 
-                            bool dup = false;
-                            for (int h = 0; h < headers.Count; h++)
+                            if (trimmed.Length <= 48 && ThoughtHeaderRegex.IsMatch(trimmed))
                             {
-                                Rect hr = headers[h].Item4;
-                                if (Math.Abs(hr.Top - singleLineRect.Top) < 16 && Math.Abs(hr.Left - singleLineRect.Left) < 36)
+                                Rect singleLineRect = (r.Height > 44)
+                                    ? new Rect(r.Left, r.Top, r.Width, 28)
+                                    : r;
+
+                                bool dup = false;
+                                for (int h = 0; h < headers.Count; h++)
                                 {
-                                    dup = true;
-                                    break;
+                                    Rect hr = headers[h].Item4;
+                                    if (Math.Abs(hr.Top - singleLineRect.Top) < 16 && Math.Abs(hr.Left - singleLineRect.Left) < 36)
+                                    {
+                                        AutomationElement bestHeader = headers[h].Item1;
+                                        AutomationElement bestContainer = headers[h].Item2;
+                                        Rect bestTitleRect = hr;
+
+                                        if (r.Height > 48)
+                                        {
+                                            bestContainer = el;
+                                        }
+                                        if (r.Height <= 44 && (bestTitleRect.Height > 44 || ct == ControlType.Button || r.Width < bestTitleRect.Width))
+                                        {
+                                            bestHeader = el;
+                                            bestTitleRect = singleLineRect;
+                                        }
+                                        headers[h] = Tuple.Create(bestHeader, bestContainer, trimmed, bestTitleRect);
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup)
+                                {
+                                    AutomationElement containerEl = (r.Height > 48) ? el : null;
+                                    headers.Add(Tuple.Create(el, containerEl, trimmed, singleLineRect));
                                 }
                             }
-                            if (!dup)
+                            else if (ct == ControlType.Text && IsLikelyThoughtParagraph(trimmed, false))
                             {
-                                headers.Add(Tuple.Create(el, trimmed, r, singleLineRect));
+                                pureTextBlocks.Add(Tuple.Create(trimmed, r));
                             }
                         }
                         catch
@@ -792,8 +864,8 @@ namespace ThreadMtOverlay
                 if (headers.Count == 0) return results;
 
                 headers.Sort(delegate(
-                    Tuple<AutomationElement, string, Rect, Rect> a,
-                    Tuple<AutomationElement, string, Rect, Rect> b)
+                    Tuple<AutomationElement, AutomationElement, string, Rect> a,
+                    Tuple<AutomationElement, AutomationElement, string, Rect> b)
                 {
                     return a.Item4.Top.CompareTo(b.Item4.Top);
                 });
@@ -801,8 +873,8 @@ namespace ThreadMtOverlay
                 for (int i = 0; i < headers.Count; i++)
                 {
                     AutomationElement headerEl = headers[i].Item1;
-                    string headerText = headers[i].Item2;
-                    Rect rawRect = headers[i].Item3;
+                    AutomationElement containerEl = headers[i].Item2;
+                    string headerText = headers[i].Item3;
                     Rect titleRect = headers[i].Item4;
                     bool preferEnglish = headerText.StartsWith("Thought", StringComparison.OrdinalIgnoreCase)
                         || headerText.StartsWith("Thinking", StringComparison.OrdinalIgnoreCase);
@@ -811,13 +883,14 @@ namespace ThreadMtOverlay
                         ? Math.Min(headers[i + 1].Item4.Top - 6, titleRect.Bottom + 420)
                         : Math.Min(winRect.Bottom - 120, titleRect.Bottom + 420);
 
-                    List<Tuple<string, Rect>> matchedParagraphs = ExtractThoughtBodyForButton(
+                    List<Tuple<string, Rect>> matchedParagraphs = ExtractThoughtBodyForHeader(
                         headerEl,
-                        rawRect,
+                        containerEl,
                         titleRect,
                         winRect,
                         maxY,
-                        preferEnglish
+                        preferEnglish,
+                        pureTextBlocks
                     );
 
                     if (matchedParagraphs.Count == 0) continue;
@@ -1692,17 +1765,18 @@ namespace ThreadMtOverlay
                             }
                         }
 
-                        // Execute ONE debounced scan when triggered
+                        // Execute ONE debounced scan when triggered by click/focus/move
                         if (_pendingScanAt != DateTime.MinValue && now >= _pendingScanAt)
                         {
                             _pendingScanAt = DateTime.MinValue;
-                            if ((now - _lastScanAt).TotalMilliseconds >= 350)
+                            if ((now - _lastScanAt).TotalMilliseconds >= 300)
                             {
                                 RunSingleScan(fg);
                             }
                         }
-                        // ONLY if a badge is currently visible, do a gentle 2.5s sync check in case user scrolled via wheel
-                        else if (_activeThought != null && (now - _lastScanAt).TotalMilliseconds >= 2500)
+                        // Gentle 1.8s periodic sync ONLY while Antigravity App is in foreground
+                        // (so scrolling an already-expanded thought into view via wheel also reveals the badge)
+                        else if ((now - _lastScanAt).TotalMilliseconds >= 1800)
                         {
                             RunSingleScan(fg);
                         }

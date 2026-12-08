@@ -1,6 +1,6 @@
 {
   "name": "thread-mt",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Zero-invasion on-demand Chain-of-Thought translator MCP App for Google Antigravity — local Ollama (0-VRAM idle auto-unload), public channels, and custom APIs.",
   "license": "MIT",
   "type": "module",

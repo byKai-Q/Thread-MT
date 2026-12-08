@@ -22787,7 +22787,7 @@ var import_node_path4 = __toESM(require("node:path"), 1);
 var GITHUB_OWNER = "byKai-Q";
 var GITHUB_REPO = "Thread-MT";
 var REPO_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
-var FALLBACK_VERSION = "1.3.2";
+var FALLBACK_VERSION = "1.3.3";
 function resolvePluginRootDir() {
   const fromAppHtml = process.env.THREAD_MT_APP_HTML?.trim();
   if (fromAppHtml && !fromAppHtml.includes("${")) {
@@ -23024,7 +23024,7 @@ function buildStateSnapshot(requestedConversationId) {
 }
 var server = new McpServer({
   name: "thread-mt",
-  version: "1.3.2"
+  version: "1.3.3"
 });
 server.registerResource(
   "thread-mt-app",
